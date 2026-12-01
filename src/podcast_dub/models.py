@@ -1,0 +1,144 @@
+"""全链路 Pydantic v2 数据契约（SPEC §4.4）。"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+SourceType = Literal["url", "podcast_rss", "local"]
+QCFlag = Literal["budget_retried", "trimmed", "llm_missing"]
+
+
+class Chapter(BaseModel):
+    start_sec: float
+    end_sec: float
+    title: str
+
+
+class EpisodeMeta(BaseModel):
+    episode_id: str
+    source_uri: str
+    source_type: SourceType
+    feed_url: str | None = None
+    rss_item_guid: str | None = None
+    title_en: str
+    channel_name: str = ""
+    upload_date: str | None = None
+    duration_sec: float = 0.0
+    description_en: str = ""
+    original_chapters: list[Chapter] = Field(default_factory=list)
+    has_video: bool = False
+    render_video: bool = False
+    raw_media_path: str = ""
+    cover_path: str | None = None
+
+
+class RawSegment(BaseModel):
+    id: int
+    start: float
+    end: float
+    speaker: str
+    text: str
+
+
+class DiarizedTranscript(BaseModel):
+    language: str = "en"
+    speakers: list[str] = Field(default_factory=list)
+    diarize_device: Literal["mps", "cpu"] = "cpu"
+    segments: list[RawSegment] = Field(default_factory=list)
+
+
+class SpeakerRef(BaseModel):
+    speaker_id: str
+    display_name: str = ""
+    ref_audio_path: str
+    ref_text: str
+    duration_sec: float
+    quality_score: float = 0.0
+    ref_segment_ids: list[int] = Field(default_factory=list)
+    qc_flags: list[str] = Field(default_factory=list)
+
+
+class SpeakerRefs(BaseModel):
+    refs: dict[str, SpeakerRef] = Field(default_factory=dict)
+
+
+class TranslatedTurn(BaseModel):
+    turn_id: int
+    speaker: str
+    start: float
+    end: float
+    target_duration: float
+    max_zh_chars: int
+    text_en: str
+    text_zh: str = ""
+    tts_text: str = ""
+    qc_flags: list[QCFlag] = Field(default_factory=list)
+
+
+class TranslatedDocument(BaseModel):
+    title_zh: str = ""
+    summary_zh: str = ""
+    shownotes_md: str = ""
+    speaker_roles: dict[str, str] = Field(default_factory=dict)
+    episode_glossary: dict[str, str] = Field(default_factory=dict)
+    chapters_zh: list[Chapter] = Field(default_factory=list)
+    turns: list[TranslatedTurn] = Field(default_factory=list)
+
+
+class TTSChunkResult(BaseModel):
+    turn_id: int
+    speaker: str
+    wav_path: str
+    actual_duration: float
+    target_duration: float
+    sample_rate: int
+    rtf: float | None = None
+    peak_memory_mb: float | None = None
+    token_count: int | None = None
+    attempts: int = 1
+    compressed_by_llm: bool = False
+    qc_status: Literal["pass", "regen", "compressed", "failed"] = "pass"
+    qc_flags: list[str] = Field(default_factory=list)
+
+
+class TTSManifest(BaseModel):
+    items: list[TTSChunkResult] = Field(default_factory=list)
+
+
+class AlignmentItem(BaseModel):
+    turn_id: int
+    place_start: float
+    speed_ratio: float = 1.0
+    borrowed_sec: float = 0.0
+    needs_compress: bool = False
+
+
+class AlignmentPlan(BaseModel):
+    items: list[AlignmentItem] = Field(default_factory=list)
+    global_speed_ratio: float = 1.0
+    drift_sec: float = 0.0
+    total_duration: float = 0.0
+
+
+class ProgressSnapshot(BaseModel):
+    stage: str = "none"
+    done: int = 0
+    total: int = 0
+    pct: float = 0.0
+    eta_sec: float | None = None
+    updated_at: str = ""
+
+
+class SourceCandidate(BaseModel):
+    source_type: SourceType
+    source_uri: str
+    feed_url: str | None = None
+    rss_item_guid: str | None = None
+    title_en: str | None = None
+    channel_name: str | None = None
+    upload_date: str | None = None
+    duration_sec: float | None = None
+    description_en: str = ""
+    cover_url: str | None = None

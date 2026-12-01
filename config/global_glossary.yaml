@@ -1,0 +1,31 @@
+keep_english:
+  - "LLM"
+  - "PMF"
+  - "Agent"
+  - "Scaling Law"
+  - "RLHF"
+  - "Transformer"
+  - "ARR"
+  - "VC"
+  - "SaaS"
+  - "API"
+  - "GPU"
+  - "OpenAI"
+  - "Anthropic"
+
+preferred_translations:
+  "inference": "推理"
+  "post-training": "后训练"
+  "hallucination": "幻觉"
+  "moat": "护城河"
+  "unit economics": "单位经济模型"
+  "founder mode": "创始人模式"
+
+spell_out_acronyms:
+  - "LLM"
+  - "PMF"
+  - "ARR"
+  - "API"
+  - "GPU"
+  - "RLHF"
+  - "VC"

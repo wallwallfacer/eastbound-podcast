@@ -1,0 +1,140 @@
+workspace_dir: "./workspace"
+db_path: "./db/jobs.sqlite"
+glossary_path: "./config/global_glossary.yaml"
+prompts_dir: "./prompts"
+
+pipeline:
+  heartbeat_sec: 30
+
+tools:
+  # ffmpeg 可执行文件；auto 会优先选择同时具备 ass/subtitles 滤镜与 h264_videotoolbox 的二进制
+  ffmpeg_path: "auto"
+
+ingest:
+  ytdlp_format: "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/bestaudio/best"
+  ytdlp_format_audio_only: "bestaudio[ext=m4a]/bestaudio/best"
+  http_timeout_sec: 60
+  user_agent: "PodcastDub/0.2 (+https://github.com/local/podcast-dub)"
+  section: null
+
+asr:
+  whisper_model: "mlx-community/whisper-large-v3-turbo"
+  language: "en"
+  vad_min_silence_ms: 300
+  initial_prompt_mode: "glossary"
+  initial_prompt_max_tokens: 200
+  drop_no_speech_prob: 0.6
+  drop_avg_logprob: -1.0
+
+diarization:
+  enabled: true
+  engine: "auto"                      # auto | pyannote | embedding
+  model_id: "pyannote/speaker-diarization-3.1"
+  device: "auto"
+  num_speakers: 2
+  chunk_sec: 600
+  chunk_overlap_sec: 30
+  embedding_model: "pyannote/wespeaker-voxceleb-resnet34-LM"
+  embedding_device: "cpu"
+  embed_window_sec: 2.0              # 声纹嵌入窗口：短窗对说话人区分度显著更好
+  embed_windows_per_turn: 1          # 每个 turn 取几个窗口的均值
+  min_turn_sec: 0.30
+  global_cluster_min_chunks: 2
+
+separation:
+  enabled: true
+  demucs_model: "htdemucs"
+  device: "mps"
+
+segmenting:
+  split_gap_sec: 0.8
+  max_turn_sec: 14.0
+  hard_max_turn_sec: 20.0
+
+ref_mining:
+  min_duration_sec: 10.0
+  max_duration_sec: 15.0
+  fallback_min_duration_sec: 5.0
+  fallback_max_duration_sec: 18.0
+  target_duration_sec: 12.0
+  duration_tolerance_sec: 5.0
+  min_words: 18
+  max_words: 45
+  max_internal_gap_sec: 0.8
+  min_rms_db: -35.0
+  hard_min_rms_db: -48.0
+  max_peak_db: -1.0
+
+llm:
+  base_url: "https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified/v1"
+  model: "openai/gpt-4.1-mini"
+  temperature: 0.2
+  max_retries: 3
+  timeout_sec: 180
+  zh_chars_per_sec: 4.4
+  chars_per_zh_han: 1.0
+  chars_per_zh_en_word: 1.5
+  budget_retry: 1
+  pass1_sample_max_turns: 60
+  pass1_sample_max_chars: 12000
+  batch_turns: 15
+  context_turns: 3
+
+tts:
+  engine: "qwen3_mlx"
+  model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+  sample_rate: 24000
+  lang_code: "Chinese"
+  split_guard: true
+  max_retries_per_segment: 2
+  duration_deviation_tolerance: 0.40
+  duration_undershoot_tolerance: 0.50
+  silence_rms_db: -45.0
+  min_effective_speech_sec: 0.3
+  max_internal_silence_sec: 2.0
+  cache_clear_interval: 50
+  seed: 42
+
+mastering:
+  turn_gap_sec: 0.08
+  max_silence_borrow_sec: 0.40
+  min_speed_ratio: 0.90
+  max_speed_ratio: 1.25
+  drift_warn_sec: 1.5
+  drift_global_speed_cap: 1.05
+  bg_duck_db: -20.0
+  target_lufs: -16.0
+  true_peak_db: -1.5
+  loudness_range: 11.0
+  mp3_bitrate: "192k"
+  render_video: true
+  video_codec: "h264_videotoolbox"
+  video_bitrate: "3500k"
+  video_audio_codec: "aac"
+  video_audio_bitrate: "192k"
+  audio_only_video_fps: 5
+  audio_only_video_resolution: "1920x1080"
+  cover_canvas_color: "#111827"
+  subtitle_font: "PingFang SC"
+  subtitle_max_zh_chars_per_line: 18
+  subtitle_max_en_chars_per_line: 72
+  subtitle_zh_offset_sec: 0.0
+
+publisher:
+  enabled: false
+  type: "s3_rss"
+  bucket_name: "my-podcast-bucket"
+  endpoint_url: "https://<account_id>.r2.cloudflarestorage.com"
+  region_name: "auto"
+  public_base_url: "https://podcast.example.com"
+  podcast_title: "英文深度访谈中文译制版"
+  podcast_description: "全开源 AI 声色保留的科技与商业长访谈中文播客"
+  podcast_author: "PodcastDub"
+  podcast_email: "owner@example.com"
+  podcast_language: "zh-cn"
+  podcast_category: "Technology"
+  podcast_cover_url: "https://podcast.example.com/cover.jpg"
+  disclaimer_footer: "注：本期节目基于公开英文访谈由开源 AI 语音模型译制，仅供中文学习交流。原节目信息见上方链接。"
+
+doctor:
+  min_free_disk_gb: 20

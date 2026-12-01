@@ -1,0 +1,342 @@
+"""Typer CLI（SPEC §7）。"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+
+import typer
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.table import Table
+
+from .config import Settings, load_settings
+from .db import Database
+from .models import EpisodeMeta, SourceCandidate
+from .utils.io import attach_section_suffix, make_episode_id
+
+app = typer.Typer(add_completion=False, help="PodcastDub — 英文长访谈全自动中文译制流水线")
+console = Console()
+
+
+def setup_logging(verbose: bool = False) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[RichHandler(console=console, rich_tracebacks=False, show_path=False)],
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+def candidate_to_meta(candidate: SourceCandidate, cfg: Settings) -> EpisodeMeta:
+    meta = EpisodeMeta(
+        episode_id=make_episode_id(
+            candidate.title_en or candidate.source_uri, candidate.source_uri, candidate.upload_date
+        ),
+        source_uri=candidate.source_uri,
+        source_type=candidate.source_type,
+        feed_url=candidate.feed_url,
+        rss_item_guid=candidate.rss_item_guid,
+        title_en=candidate.title_en or candidate.source_uri,
+        channel_name=candidate.channel_name or "",
+        upload_date=candidate.upload_date,
+        duration_sec=float(candidate.duration_sec or 0.0),
+        description_en=candidate.description_en,
+        has_video=False,
+        render_video=cfg.mastering.render_video,
+    )
+    return meta
+
+
+@app.command()
+def doctor(deep: bool = typer.Option(False, "--deep", help="真实加载 pyannote/TTS 模型各一次（慢，需要 HF Token）")):
+    """Apple Silicon 环境自检。"""
+    from .doctor import FAIL, run_checks
+
+    setup_logging(False)
+    cfg = load_settings()
+    results = run_checks(cfg, deep=deep)
+    table = Table(title="PodcastDub doctor")
+    table.add_column("检查项")
+    table.add_column("状态")
+    table.add_column("详情", overflow="fold")
+    for item in results:
+        style = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "SKIP": "dim"}.get(item.status, "")
+        table.add_row(item.name, f"[{style}]{item.status}[/{style}]", item.detail)
+    console.print(table)
+    if any(r.status == FAIL for r in results):
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def add(
+    uri: str = typer.Argument(..., help="本地文件 / 单集 URL / 播客 RSS"),
+    latest: int = typer.Option(1, "--latest", help="RSS 模式下拉取最新 N 期"),
+    match: str | None = typer.Option(None, "--match", help="RSS 模式按标题关键词过滤"),
+    no_video: bool = typer.Option(False, "--no-video", help="只下音频并跳过 MP4 渲染"),
+    force: bool = typer.Option(False, "--force", help="source_uri 已存在时重新入队"),
+    section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
+):
+    """发现单集并写入 SQLite 队列。"""
+    setup_logging()
+    cfg = load_settings()
+    if section:
+        cfg.ingest.section = section
+    db = Database(cfg.db_path)
+    from .stages.s1_ingest import pick_adapter
+
+    try:
+        adapter = pick_adapter(cfg, uri)
+    except RuntimeError:
+        console.print(f"[red]无法识别的输入：{uri}[/red]")
+        raise typer.Exit(code=2) from None
+
+    candidates = adapter.discover(uri, latest=latest, match=match)
+    if not candidates:
+        console.print("[red]没有发现任何候选单集[/red]")
+        raise typer.Exit(code=1)
+
+    added = 0
+    for candidate in candidates:
+        # 同一 URL 的不同片段视为不同单集（去重键带 #section=）
+        candidate.source_uri = attach_section_suffix(candidate.source_uri, section or cfg.ingest.section)
+        existing = db.find_by_source_uri(candidate.source_uri)
+        if existing:
+            if not force:
+                console.print(f"[yellow]已存在，跳过：{existing['episode_id']}[/yellow]")
+                continue
+            db.delete_episode(existing["episode_id"])
+        meta = candidate_to_meta(candidate, cfg)
+        if no_video:
+            meta.has_video = False
+            meta.render_video = False
+        workspace_path = meta.episode_id
+        episode_dir = cfg.episode_dir(workspace_path)
+        episode_dir.mkdir(parents=True, exist_ok=True)
+        (episode_dir / "work").mkdir(exist_ok=True)
+        from .utils.io import atomic_write_json
+
+        atomic_write_json(episode_dir / "meta.json", meta)
+        if db.insert_episode(meta, workspace_path):
+            added += 1
+            console.print(f"[green]已入队[/green] {meta.episode_id}  {meta.title_en[:70]}")
+        else:
+            console.print("[yellow]source_uri 冲突，跳过[/yellow]")
+    console.print(f"共入队 {added} 条")
+    db.close()
+
+
+@app.command("list")
+def list_cmd(as_json: bool = typer.Option(False, "--json", help="输出 JSON")):
+    """列出所有任务。"""
+    setup_logging(False)
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    rows = db.list_episodes()
+    if as_json:
+        # 必须是可解析的纯 JSON：rich 会按终端宽度折行，不能用 console.print
+        print(json.dumps(rows, ensure_ascii=False, default=str))
+        db.close()
+        return
+    table = Table(title="PodcastDub tasks")
+    for column in ("episode_id", "source", "title", "status", "stage", "时长", "video", "publish"):
+        table.add_column(column)
+    for row in rows:
+        table.add_row(
+            row["episode_id"],
+            row["source_type"],
+            (row["title_en"] or "")[:40],
+            row["status"],
+            row["current_stage"] or "-",
+            f"{row['duration_sec'] or 0:.0f}s" if row["duration_sec"] else "-",
+            "yes" if row["render_video"] else "no",
+            row["publish_status"],
+        )
+    console.print(table)
+    db.close()
+
+
+@app.command()
+def run(
+    id: str | None = typer.Option(None, "--id", help="只跑指定 episode_id"),
+    until: str | None = typer.Option(None, "--until", help="跑到指定阶段（s1..s7）"),
+    jobs: int = typer.Option(1, "--jobs", help="并行任务数（MVP 仅支持 1）"),
+    no_caffeinate: bool = typer.Option(False, "--no-caffeinate"),
+    no_video: bool = typer.Option(False, "--no-video"),
+    section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
+):
+    """串行执行流水线。"""
+    setup_logging()
+    if jobs != 1:
+        console.print("[red]--jobs 目前仅支持 1（并行编排属于 Phase 2）[/red]")
+        raise typer.Exit(code=2)
+    cfg = load_settings()
+    if section:
+        cfg.ingest.section = section
+    db = Database(cfg.db_path)
+    from .pipeline import run_episode
+
+    targets = [id] if id else [row["episode_id"] for row in db.list_episodes(status="pending")]
+    if not targets:
+        console.print("[yellow]没有待执行任务[/yellow]")
+        return
+    failures = 0
+    for episode_id in targets:
+        log_path = cfg.episode_dir(db.get_episode(episode_id)["workspace_path"]) / "pipeline.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logging.getLogger().addHandler(file_handler)
+        try:
+            run_episode(cfg, db, episode_id, until=until, caffeinate=not no_caffeinate, force_no_video=no_video)
+            console.print(f"[green]完成[/green] {episode_id}")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            console.print(f"[red]失败[/red] {episode_id}: {str(exc)[:300]}")
+        finally:
+            logging.getLogger().removeHandler(file_handler)
+    db.close()
+    if failures and id:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def status(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
+    """打印心跳进度与最近阶段 metrics。"""
+    setup_logging(False)
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(episode_id)
+    if row is None:
+        console.print("[red]未知任务[/red]")
+        raise typer.Exit(code=1)
+    episode_dir = cfg.episode_dir(row["workspace_path"])
+    progress = episode_dir / "work" / "progress.json"
+    if progress.exists():
+        console.print(progress.read_text(encoding="utf-8"))
+    table = Table(title=f"{episode_id} stage_runs")
+    for column in ("stage", "status", "started", "metrics"):
+        table.add_column(column, overflow="fold")
+    for stage in db.stage_runs(episode_id):
+        table.add_row(stage["stage_name"], stage["status"], stage["started_at"] or "", stage["metrics_json"] or "")
+    console.print(table)
+    db.close()
+
+
+@app.command("probe-tts")
+def probe_tts_cmd(
+    id: str = typer.Option(..., "--id", help="episode_id"),
+    turns_per_speaker: int = typer.Option(3, "--turns-per-speaker"),
+):
+    """为每位说话人渲染试听样音（不写清单、不做质检门禁）。"""
+    setup_logging()
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(id)
+    if row is None:
+        console.print("[red]未知任务[/red]")
+        raise typer.Exit(code=1)
+    from .pipeline import build_context
+    from .stages.base import load_meta
+    from .stages.s5_tts import probe_tts
+
+    episode_dir = cfg.episode_dir(row["workspace_path"])
+    meta = load_meta(episode_dir)
+    ctx = build_context(cfg, db, meta, row["workspace_path"], logging.getLogger("probe"))
+    produced = probe_tts(ctx, turns_per_speaker)
+    for path in produced:
+        console.print(str(path))
+    db.close()
+
+
+@app.command()
+def retry(
+    episode_id: str = typer.Argument(..., metavar="EPISODE_ID"),
+    from_stage: str = typer.Option("s1", "--from", help="从该阶段起重跑"),
+    until: str | None = typer.Option(None, "--until", help="跑到指定阶段（s1..s7）"),
+):
+    """重置指定阶段及之后的状态并重新执行。"""
+    setup_logging()
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(episode_id)
+    if row is None:
+        console.print("[red]未知任务[/red]")
+        raise typer.Exit(code=1)
+    db.reset_from_stage(episode_id, from_stage)
+    from .pipeline import build_context, run_episode
+    from .stages.base import clean_from, load_meta
+
+    episode_dir = cfg.episode_dir(row["workspace_path"])
+    if (episode_dir / "meta.json").exists():
+        ctx = build_context(cfg, db, load_meta(episode_dir), row["workspace_path"], logging.getLogger("retry"))
+        removed = clean_from(ctx, from_stage)
+        console.print(f"[yellow]已清理 {len(removed)} 个下游产物[/yellow]")
+    run_episode(cfg, db, episode_id, until=until)
+    db.close()
+
+
+@app.command()
+def publish(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
+    """单独重新触发 Stage 7。"""
+    setup_logging()
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(episode_id)
+    if row is None:
+        console.print("[red]未知任务[/red]")
+        raise typer.Exit(code=1)
+    from .pipeline import build_context
+    from .stages.base import load_meta
+    from .stages.s7_archive_pub import ArchivePublishStage
+
+    episode_dir = cfg.episode_dir(row["workspace_path"])
+    ctx = build_context(cfg, db, load_meta(episode_dir), row["workspace_path"], logging.getLogger("publish"))
+    previous_status = row["status"]
+    run_id = db.start_stage(episode_id, "s7_archive_pub")
+    try:
+        metrics = ArchivePublishStage().run(ctx)
+    except Exception:
+        db.finish_stage(run_id, "failed", error_message="publish failed")
+        db.mark_failed(episode_id, "s7_archive_pub: publish failed")
+        raise
+    db.finish_stage(run_id, "completed", metrics=metrics)
+    # 单独重推不改变任务整体状态；七个阶段都完成时恢复 completed
+    from .stages.base import STAGE_NAMES
+
+    if previous_status == "completed" or set(STAGE_NAMES) <= db.completed_stages(episode_id):
+        db.mark_completed(episode_id)
+    console.print("[green]发布完成[/green]")
+    db.close()
+
+
+@app.command("clean-work")
+def clean_work(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
+    """清理已完成任务的大体积中间 WAV。"""
+    setup_logging(False)
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(episode_id)
+    if row is None:
+        console.print("[red]未知任务[/red]")
+        raise typer.Exit(code=1)
+    if row["status"] != "completed":
+        console.print("[red]仅允许清理 status=completed 的任务[/red]")
+        raise typer.Exit(code=2)
+    work = cfg.episode_dir(row["workspace_path"]) / "work"
+    keep = {"meta.json", "tts_manifest.jsonl", "tts_manifest.json", "progress.json"}
+    removed = 0
+    for path in work.rglob("*.wav"):
+        if path.name in keep:
+            continue
+        path.unlink(missing_ok=True)
+        removed += 1
+    console.print(f"已清理 {removed} 个中间 WAV 文件")
+    db.close()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

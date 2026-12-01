@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+workspace/
+db/
+.scratch/
+.env
+.pytest_cache/
+.pi/
