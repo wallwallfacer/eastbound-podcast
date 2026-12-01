@@ -397,6 +397,17 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 | S6 mastering | 12.0s | mp3 57.6s / **-16.41 LUFS**（目标 -16）；mp4 1920×1080 硬字幕；`-c:a aac` |
 | S7 归档 | <1s | transcript/shownotes + （publisher 关闭时）本地发布 |
 
+### 产物验收（120s 片段，真实素材）
+
+| 项目 | 实测 |
+| :--- | :--- |
+| `dist/episode_zh.mp3` | 116.14s，**-16.28 LUFS**（目标 -16），ID3 标题/封面/6–10 章节齐全 |
+| `dist/episode_zh.mp4` | 116.14s，1920×1080，硬烧双语字幕（中文均分两行 + 英文两行，无压字） |
+| 三份 SRT | `subtitles_bilingual.srt` / `subtitles_zh.srt` / `subtitles_en.srt` |
+| 声色区分（客观证据） | 各 turn 基频中位数：`SPEAKER_00 ≈ 141 Hz`（男声），`SPEAKER_01 ≈ 204 Hz`（女声）→ 两路克隆音色确实不同 |
+| 说话人角色 | Pass1 自动识别为「主持人 Fred / 嘉宾 Will DePue」 |
+| 压缩自愈 | 14 句中 3 句被对齐预演判定需要压缩，走 `compress_turn` 重跑并标记 `compressed` |
+
 ### 实现期发现并修正的真实问题（已回写 SPEC 0.2.1）
 
 1. `mlx_whisper.transcribe` 无 `vad_filter` 参数 → 改用 `no_speech_threshold` / `logprob_threshold` + 自研能量 VAD 切长段。
