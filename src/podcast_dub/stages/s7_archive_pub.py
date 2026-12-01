@@ -27,7 +27,7 @@ def build_transcript_markdown(meta: EpisodeMeta, doc: TranslatedDocument) -> str
         f"channel_name: {meta.channel_name}",
         f"duration_sec: {meta.duration_sec}",
         f"upload_date: {meta.upload_date or ''}",
-        f"episode_id_tag: podcastdub",
+        f"source_type: {meta.source_type}",
         "tags: [podcast, dubbed, zh]",
         "---",
         "",
