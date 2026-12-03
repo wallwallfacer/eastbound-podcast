@@ -1,18 +1,23 @@
-"""Stage 5：本地克隆合成 + 质检自愈 + JSONL 清单双写（SPEC Stage 5）。"""
+"""Stage 5：本地克隆合成 + 质检自愈 + 清单双写（SPEC Stage 5）。
+
+v0.3.3 提速：同一说话人批处理（`synthesize_batch`）+ 说话人级并行 worker 进程，
+质检验收与断点续跑语义完全不变；音质指标写入 `work/tts_quality.json`。
+"""
 
 from __future__ import annotations
 
 import json
 import logging
+import multiprocessing as mp
+import os
 import time
 from pathlib import Path
 
-import numpy as np
-
 from ..config import Settings
 from ..engines.qwen3_mlx_tts import Qwen3MlxTTSEngine
+from ..engines.tts_batch_runner import TurnJob, synthesize_group, wav_path_for, worker_main
 from ..interfaces.tts import TTSEngine
-from ..models import SpeakerRefs, TTSChunkResult, TranslatedDocument, TranslatedTurn
+from ..models import SpeakerRef, SpeakerRefs, TTSChunkResult, TranslatedDocument
 from ..utils.io import atomic_write_json
 from ..utils.media import (
     effective_speech_sec,
@@ -22,6 +27,7 @@ from ..utils.media import (
 )
 from ..utils.memory import release_memory
 from ..utils.progress import ProgressWriter
+from ..utils.quality import evaluate_tts_quality
 from .base import Stage, StageContext
 
 log = logging.getLogger(__name__)
@@ -44,9 +50,7 @@ def read_manifest_jsonl(path: Path) -> dict[int, TTSChunkResult]:
     done: dict[int, TTSChunkResult] = {}
     if not path.exists():
         return done
-    text = path.read_text(encoding="utf-8")
-    lines = text.split("\n")
-    for line in lines:
+    for line in path.read_text(encoding="utf-8").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -54,9 +58,38 @@ def read_manifest_jsonl(path: Path) -> dict[int, TTSChunkResult]:
             item = TTSChunkResult.model_validate(json.loads(line))
         except Exception:  # noqa: BLE001
             continue
-        if item.qc_status in {"pass", "compressed"} and Path(item.wav_path).exists():
+        if item.qc_status in {"pass", "regen", "compressed"} and Path(item.wav_path).exists():
             done[item.turn_id] = item
     return done
+
+
+def read_shard_lines(paths: list[Path]) -> list[TTSChunkResult]:
+    """读取所有 shard（worker 产物）；损坏行丢弃。"""
+    out: list[TTSChunkResult] = []
+    for path in paths:
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(TTSChunkResult.model_validate(json.loads(line)))
+            except Exception:  # noqa: BLE001
+                continue
+    return out
+
+
+def group_by_speaker(turns, refs: dict[str, SpeakerRef]) -> dict[str, list[TurnJob]]:
+    """按说话人分组；组内按文本长度升序（长度相近同批减少 padding 浪费）。"""
+    groups: dict[str, list[TurnJob]] = {}
+    fallback = next(iter(refs.values())).speaker_id if refs else ""
+    for turn in turns:
+        speaker = turn.speaker if turn.speaker in refs else fallback
+        groups.setdefault(speaker, []).append(TurnJob.from_turn(turn))
+    for jobs in groups.values():
+        jobs.sort(key=lambda j: (len(j.text), j.turn_id))
+    return groups
 
 
 class TTSStage(Stage):
@@ -69,53 +102,116 @@ class TTSStage(Stage):
         manifest = ctx.work / "tts_manifest.json"
         return manifest.exists() and manifest.stat().st_size > 2
 
-    # -- engine --------------------------------------------------------
     def engine(self, ctx: StageContext) -> TTSEngine:
         if self._engine is None:
             self._engine = Qwen3MlxTTSEngine(ctx.cfg)
         return self._engine
 
-    # -- 单句闭环 ------------------------------------------------------
-    def _synthesize_turn(
+    # -- 串行（单进程）路径 --------------------------------------------
+    def _run_inprocess(
         self,
         ctx: StageContext,
-        engine: TTSEngine,
-        turn: TranslatedTurn,
-        ref,
-        attempts_offset: int = 0,
-    ) -> TTSChunkResult:
+        groups: dict[str, list[TurnJob]],
+        refs: dict[str, SpeakerRef],
+        on_result,
+        progress: ProgressWriter,
+    ) -> int:
         cfg = ctx.cfg
-        out = ctx.work / "tts" / f"{turn.turn_id}.wav"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        attempts = 0
-        flags: list[str] = []
-        last_result: TTSChunkResult | None = None
-        while attempts <= cfg.tts.max_retries_per_segment:
-            seed = cfg.tts.seed + attempts
-            attempts += 1
-            result = engine.synthesize(
-                text=turn.tts_text,
-                ref_audio_path=Path(ref.ref_audio_path),
-                ref_text=ref.ref_text,
-                out_wav_path=out,
-                target_duration=turn.target_duration,
-                seed=seed,
-            )
-            result.turn_id = turn.turn_id
-            result.speaker = turn.speaker
-            result.attempts = attempts + attempts_offset
-            ok, qc_flags = qc_check(out, cfg)
-            result.qc_flags = flags + qc_flags
-            last_result = result
-            if ok:
-                result.qc_status = "pass" if attempts == 1 else "regen"
-                return result
-            flags = sorted(set(flags + ["speed_retry"]))
-            log.warning("turn %d 质检失败 %s，换 seed 重试", turn.turn_id, qc_flags)
-        if last_result is not None:
-            last_result.qc_status = "failed"
-            return last_result
-        raise RuntimeError(f"turn {turn.turn_id} 合成失败")
+        engine = self.engine(ctx)
+        written = 0
+        try:
+
+            def note(result: TTSChunkResult) -> str:
+                return f"tts {result.turn_id} {result.actual_duration:.2f}s"
+
+            for speaker, jobs in groups.items():
+                ref = refs[speaker]
+                written += synthesize_group(
+                    cfg,
+                    engine,
+                    ctx.work,
+                    speaker,
+                    Path(ref.ref_audio_path),
+                    ref.ref_text,
+                    jobs,
+                    on_result,
+                    progress_note=note,
+                )
+                progress.tick(0)
+        finally:
+            if hasattr(engine, "unload"):
+                engine.unload()
+        return written
+
+    # -- 并行（多进程）路径 --------------------------------------------
+    def _run_parallel(
+        self,
+        ctx: StageContext,
+        groups: dict[str, list[TurnJob]],
+        refs: dict[str, SpeakerRef],
+        progress: ProgressWriter,
+    ) -> tuple[int, dict[str, list[TurnJob]]]:
+        """返回 (已完成句数, 需要串行补跑的剩余分组)。"""
+        cfg = ctx.cfg
+        shard_dir = ctx.work / "tts_shards"
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        ctx_msg = mp.get_context("spawn")
+        cfg_dump = cfg.model_dump()
+        procs: list[tuple[mp.process.BaseProcess, str, Path, list[TurnJob]]] = []
+
+        for speaker, jobs in groups.items():
+            ref = refs[speaker]
+            shard = shard_dir / f"{speaker}.jsonl"
+            payload = {
+                "cfg": cfg_dump,
+                "work": str(ctx.work),
+                "shard": str(shard),
+                "speaker": speaker,
+                "ref_audio_path": str(ref.ref_audio_path),
+                "ref_text": ref.ref_text,
+                "jobs": [job.to_dict() for job in jobs],
+            }
+            proc = ctx_msg.Process(target=worker_main, args=(payload,), daemon=False)
+            proc.start()
+            procs.append((proc, speaker, shard, jobs))
+            log.info("worker 已启动：%s（%d 句，pid=%s）", speaker, len(jobs), proc.pid)
+
+        completed: set[int] = set()
+        stall_limit = float(cfg.tts.worker_stall_timeout_sec)
+        last_counts = {speaker: 0 for _, speaker, _, _ in procs}
+        last_progress_at = {speaker: time.time() for _, speaker, _, _ in procs}
+        failed_speakers: dict[str, list[TurnJob]] = {}
+
+        while any(proc.is_alive() for proc, *_ in procs):
+            time.sleep(1.0)
+            now = time.time()
+            for proc, speaker, shard, jobs in procs:
+                done_now = len(read_shard_lines([shard]))
+                if done_now > last_counts[speaker]:
+                    progress.tick(done_now - last_counts[speaker])
+                    last_counts[speaker] = done_now
+                    last_progress_at[speaker] = now
+                if proc.is_alive() and (now - last_progress_at[speaker]) > stall_limit:
+                    log.error("worker %s 超过 %.0fs 无新产物，判定卡死并终止", speaker, stall_limit)
+                    proc.terminate()
+            if progress.path is not None and now - getattr(progress, "_last", 0.0) > cfg.pipeline.heartbeat_sec:
+                progress.force()
+
+        for proc, speaker, shard, jobs in procs:
+            proc.join(timeout=30)
+            shard_items = read_shard_lines([shard])
+            ok_ids = {r.turn_id for r in shard_items if r.qc_status != "failed"}
+            completed |= ok_ids
+            remaining = [job for job in jobs if job.turn_id not in ok_ids]
+            if remaining:
+                log.warning(
+                    "worker %s 仍有 %d 句未完成（退出码 %s），转串行补跑",
+                    speaker,
+                    len(remaining),
+                    proc.exitcode,
+                )
+                failed_speakers[speaker] = remaining
+        return len(completed), failed_speakers
 
     # -- run -----------------------------------------------------------
     def run(self, ctx: StageContext) -> dict:
@@ -129,49 +225,125 @@ class TTSStage(Stage):
         ).refs
         jsonl = ctx.work / "tts_manifest.jsonl"
         done = read_manifest_jsonl(jsonl)
-        engine = self.engine(ctx)
-        progress = ProgressWriter(ctx.progress_path, "s5", total=len(doc.turns), interval=cfg.pipeline.heartbeat_sec)
+        progress = ProgressWriter(
+            ctx.progress_path, "s5", total=len(doc.turns), interval=cfg.pipeline.heartbeat_sec
+        )
         progress.done = len(done)
         if done:
             log.info("断点续跑：已完成 %d/%d 句", len(done), len(doc.turns))
 
-        results: dict[int, TTSChunkResult] = dict(done)
+        pending = [t for t in doc.turns if t.turn_id not in done]
+        groups = group_by_speaker(pending, refs) if pending else {}
+        workers = max(1, int(cfg.tts.parallel_workers))
+        # 注入引擎（测试 / probe）或显式禁用多进程时一律走单进程，避免测试里加载真模型
+        mp_disabled = bool(os.environ.get("PODCASTDUB_DISABLE_MP")) or self._engine is not None
+        parallel = workers > 1 and len(groups) > 1 and not mp_disabled
+        log.info(
+            "S5 计划：待合成 %d 句 / %d 个说话人；batch_size=%d，并行 workers=%d（%s）",
+            len(pending),
+            len(groups),
+            cfg.tts.batch_size,
+            min(workers, max(1, len(groups))),
+            "多进程" if parallel else "单进程",
+        )
+
         jsonl.parent.mkdir(parents=True, exist_ok=True)
+        shard_paths: list[Path] = []
+        leftover: dict[str, list[TurnJob]] = {}
         written = 0
-        retries = 0
         with jsonl.open("a", encoding="utf-8") as fh:
-            for turn in doc.turns:
-                if turn.turn_id in results:
-                    continue
-                ref = refs.get(turn.speaker) or next(iter(refs.values()))
-                result = self._synthesize_turn(ctx, engine, turn, ref)
-                result.wav_path = str(ctx.work / "tts" / f"{turn.turn_id}.wav")
-                results[turn.turn_id] = result
-                retries += max(0, result.attempts - 1)
+
+            def on_result(result: TTSChunkResult) -> None:
                 fh.write(json.dumps(result.model_dump(mode="json"), ensure_ascii=False) + "\n")
                 fh.flush()
-                written += 1
-                progress.tick(1, note=f"tts {turn.turn_id} {result.actual_duration:.2f}s")
-                if len(results) % 25 == 0:
-                    self._snapshot(ctx, results)
-                if written % max(1, cfg.tts.cache_clear_interval) == 0:
-                    release_memory()
+                progress.tick(1)
 
-        if hasattr(engine, "unload"):
-            engine.unload()
-        self._snapshot(ctx, results)
+            if pending:
+                if parallel:
+                    shard_paths = [ctx.work / "tts_shards" / f"{spk}.jsonl" for spk in groups]
+                    try:
+                        completed, leftover = self._run_parallel(ctx, groups, refs, progress)
+                        written += completed
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("多进程合成失败（%s），退回单进程", str(exc)[:200])
+                        leftover = groups
+                    # 合并 worker 产物进主清单
+                    merged = read_shard_lines(shard_paths)
+                    for item in merged:
+                        fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False) + "\n")
+                    fh.flush()
+                    if merged and not leftover:
+                        progress.force()
+                else:
+                    leftover = groups
+
+                if leftover:
+                    written += self._run_inprocess(ctx, leftover, refs, on_result, progress)
+
+        self._merge_manifest(ctx, done, jsonl, shard_paths)
+        self._snapshot(ctx, read_manifest_all(ctx.work / "tts_manifest.jsonl"))
+
+        results = read_manifest_all(ctx.work / "tts_manifest.jsonl")
+        mode = f"batch{cfg.tts.batch_size}" if cfg.tts.batch_size > 1 else "single"
+        if parallel:
+            mode += f"+parallel{min(workers, max(1, len(groups)))}"
+        quality = evaluate_tts_quality(
+            ctx.work, cfg, {r.turn_id: r for r in results.values()}, refs, mode=mode
+        )
+
         rtf_values = [r.rtf for r in results.values() if r.rtf is not None]
         peaks = [r.peak_memory_mb for r in results.values() if r.peak_memory_mb is not None]
+        failed = [r.turn_id for r in results.values() if r.qc_status == "failed"]
         words = sum(len(t.text_zh) for t in doc.turns)
-        log.info("Stage5 完成：%d 句合成（新增 %d）", len(results), written)
-        return {
-            "elapsed_sec": round(time.time() - started, 2),
+        elapsed = time.time() - started
+        log.info(
+            "Stage5 完成：%d 句（新增 %d，失败 %d），耗时 %.0fs",
+            len(results),
+            written,
+            len(failed),
+            elapsed,
+        )
+        metrics = {
+            "elapsed_sec": round(elapsed, 2),
             "turns": len(results),
             "words": words,
-            "retries": retries,
+            "retries": sum(max(0, r.attempts - 1) for r in results.values()),
+            "failed": len(failed),
+            "batch_size": cfg.tts.batch_size,
+            "workers": min(workers, max(1, len(groups))) if parallel else 1,
             "rtf_avg": round(sum(rtf_values) / len(rtf_values), 3) if rtf_values else None,
             "peak_mem_mb": round(max(peaks), 1) if peaks else None,
         }
+        if quality:
+            metrics["quality"] = quality
+        return metrics
+
+    # -- 合并 ----------------------------------------------------------
+    def _merge_manifest(
+        self,
+        ctx: StageContext,
+        done: dict[int, TTSChunkResult],
+        jsonl: Path,
+        shard_paths: list[Path],
+    ) -> None:
+        """把主清单 + worker shard 合并去重（turn_id 末次为准）后原子重写。"""
+        merged: dict[int, TTSChunkResult] = dict(read_manifest_all(jsonl))
+        for item in read_shard_lines(shard_paths):
+            merged[item.turn_id] = item
+        for turn_id, item in done.items():
+            merged.setdefault(turn_id, item)
+        ordered = [merged[k] for k in sorted(merged)]
+        tmp = jsonl.with_suffix(".jsonl.tmp")
+        tmp.write_text(
+            "".join(json.dumps(r.model_dump(mode="json"), ensure_ascii=False) + "\n" for r in ordered),
+            encoding="utf-8",
+        )
+        tmp.replace(jsonl)
+        for path in shard_paths:
+            path.unlink(missing_ok=True)
+        shard_dir = ctx.work / "tts_shards"
+        if shard_dir.is_dir() and not any(shard_dir.iterdir()):
+            shard_dir.rmdir()
 
     @staticmethod
     def _snapshot(ctx: StageContext, results: dict[int, TTSChunkResult]) -> None:
@@ -179,6 +351,23 @@ class TTSStage(Stage):
 
         ordered = [results[k] for k in sorted(results)]
         atomic_write_json(ctx.work / "tts_manifest.json", TTSManifest(items=ordered))
+
+
+def read_manifest_all(path: Path) -> dict[int, TTSChunkResult]:
+    """读取主清单全部条目（含 failed），后写覆盖先写。"""
+    out: dict[int, TTSChunkResult] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = TTSChunkResult.model_validate(json.loads(line))
+        except Exception:  # noqa: BLE001
+            continue
+        out[item.turn_id] = item
+    return out
 
 
 def probe_tts(ctx: StageContext, turns_per_speaker: int = 3, engine: TTSEngine | None = None) -> list[Path]:

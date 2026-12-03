@@ -121,6 +121,15 @@ class LLMCfg(Strict):
     api_key: str = Field(default="", exclude=True)
 
 
+class TTSQualityCfg(Strict):
+    """音质客观指标（只告警、不阻断）。"""
+
+    enabled: bool = True
+    sample_turns: int = 40
+    similarity_warn: float = 0.45
+    f0_iqr_warn_hz: float = 30.0
+
+
 class TTSCfg(Strict):
     engine: str = "qwen3_mlx"
     model_id: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
@@ -135,6 +144,12 @@ class TTSCfg(Strict):
     max_internal_silence_sec: float = 2.0
     cache_clear_interval: int = 50
     seed: int = 42
+    # 提速旋钮（v0.3.3）：同说话人批处理 + 说话人级并行进程
+    batch_size: int = 4
+    parallel_workers: int = 2
+    batch_fallback_to_single: bool = True
+    worker_stall_timeout_sec: int = 600
+    quality: TTSQualityCfg = Field(default_factory=TTSQualityCfg)
 
 
 class MasteringCfg(Strict):
