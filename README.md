@@ -106,8 +106,10 @@ ZH  ┃███┃ ␣0.6s ┃████┃ ␣0.2s ┃██████┃
 | S5 TTS | 7 句 / 47s 纯合成 | 14 句 / **667s** |
 | S6 混音+字幕 | 12s | 21s |
 
-> ⚠️ **S5 是当前瓶颈**：`mlx-audio` 的 Qwen3-TTS 每次 `generate()` 约 25–40s（模型自报 RTF 0.05–0.24，开销在库内部）。
-> 1 小时单集大约需要 2.5–4 小时。Phase 2 优化方向：长度分桶批处理、`stream=True` 固定上下文、换 0.6B 模型、先出字幕稿再夜间跑 TTS。
+> **S5 提速（v0.3.3）**：同一说话人的句子走批处理（`tts.batch_size`，默认 8），实测 **2.09×**
+> （24 句基准：单句 125.2s → 批 8 59.8s；全集 388 句实跑 871s ≈ 2.24s/句），音质指标同步产出到
+> `work/tts_quality.json`（声纹相似度 + 基频 IQR）。双进程（`parallel_workers`）在本机无收益，默认 1。
+> 基准脚本：`uv run python scripts/bench_tts_speed.py --episode-id <id> --turns 12`。
 
 > 注：下载本来就是纯音频（`bestaudio[ext=m4a]/bestaudio/best`），字幕通道只省 S2 里的 Whisper（约 5–10 分钟/1 小时素材），**Demucs 仍照跑**（S6 需要 `audio_bg.wav` 做背景压低）。
 

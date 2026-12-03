@@ -181,6 +181,12 @@ class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
         total_audio = sum(len(a) / rates[i] for i, a in audios.items())
         batch_rtf = (elapsed / total_audio) if total_audio > 0 else None
         peak_mb = (max(peaks) / (1024 * 1024)) if peaks else None
+        # 库内 get_peak_memory() 常被上一轮 clear_cache 归零，补一个 active 值兜底
+        try:
+            active_mb = float(mx.get_active_memory()) / (1024 * 1024)
+            peak_mb = max(peak_mb or 0.0, active_mb) or None
+        except Exception:  # noqa: BLE001
+            pass
 
         out: list[TTSChunkResult] = []
         for idx, item in enumerate(items):

@@ -58,9 +58,9 @@ def pick_jobs(doc: TranslatedDocument, per_speaker: int) -> dict[str, list[TurnJ
     return picked
 
 
-def run_serial(cfg, groups, refs, out_dir: Path) -> list[Path]:
+def run_serial(cfg, groups, refs, out_dir: Path) -> list[tuple[str, Path]]:
     engine = Qwen3MlxTTSEngine(cfg)
-    produced: list[Path] = []
+    produced: list[tuple[str, Path]] = []
     try:
         for speaker, jobs in groups.items():
             ref = refs[speaker] if speaker in refs else next(iter(refs.values()))
@@ -72,14 +72,14 @@ def run_serial(cfg, groups, refs, out_dir: Path) -> list[Path]:
                 Path(ref.ref_audio_path),
                 ref.ref_text,
                 jobs,
-                lambda r: produced.append(Path(r.wav_path)),
+                lambda r, spk=speaker: produced.append((spk, Path(r.wav_path))),
             )
     finally:
         engine.unload()
     return produced
 
 
-def run_parallel(cfg, groups, refs, out_dir: Path) -> list[Path]:
+def run_parallel(cfg, groups, refs, out_dir: Path) -> list[tuple[str, Path]]:
     ctx = mp.get_context("spawn")
     procs = []
     for speaker, jobs in groups.items():
@@ -98,21 +98,26 @@ def run_parallel(cfg, groups, refs, out_dir: Path) -> list[Path]:
         procs.append(proc)
     for proc in procs:
         proc.join()
-    produced: list[Path] = []
+    produced: list[tuple[str, Path]] = []
     for speaker in groups:
         shard = out_dir / f"shard_{speaker}.jsonl"
         if not shard.exists():
             continue
         for line in shard.read_text(encoding="utf-8").split("\n"):
-            if line.strip():
-                produced.append(Path(json.loads(line)["wav_path"]))
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            produced.append((item.get("speaker", speaker), Path(item["wav_path"])))
     return produced
 
 
-def score_quality(paths: list[Path], refs, cfg) -> dict:
+def score_quality(pairs: list[tuple[str, Path]], refs, cfg) -> dict:
+    """按说话人分别统计后取平均（跨说话人合并会虚高 F0 IQR）。"""
     embedder = _SpeakerEmbedder(cfg)
     sims: list[float] = []
     f0s: list[float] = []
+    per_speaker_f0: dict[str, list[float]] = {}
+    per_speaker_sim: dict[str, list[float]] = {}
     try:
         ref_emb: dict[str, np.ndarray] = {}
         for speaker, ref in refs.items():
@@ -120,26 +125,29 @@ def score_quality(paths: list[Path], refs, cfg) -> dict:
             emb = embedder.embed(audio, sr)
             if emb is not None:
                 ref_emb[speaker] = emb
-        for path in paths:
+        for speaker, path in pairs:
             if not path.exists():
                 continue
             audio, sr = read_wav_mono(path)
             f0 = median_f0(audio, sr)
             if f0:
                 f0s.append(f0)
-            speaker = path.parent.name
+                per_speaker_f0.setdefault(speaker, []).append(f0)
+            ref_vec = ref_emb.get(speaker)
+            if ref_vec is None and ref_emb:
+                ref_vec = next(iter(ref_emb.values()))
             emb = embedder.embed(audio, sr)
-            for spk, ref_vec in ref_emb.items():
-                if emb is not None and (spk in str(path) or len(ref_emb) == 1):
-                    sims.append(cosine(ref_vec, emb))
-                    break
+            if emb is not None and ref_vec is not None:
+                sim = cosine(ref_vec, emb)
+                sims.append(sim)
+                per_speaker_sim.setdefault(speaker, []).append(sim)
     finally:
         embedder.unload()
     return {
         "sim_mean": round(float(np.mean(sims)), 4) if sims else None,
         "f0_median": round(float(np.median(f0s)), 2) if f0s else None,
         "f0_iqr": round(iqr(f0s), 2) if f0s else None,
-        "n_audio": len(paths),
+        "n_audio": len(pairs),
     }
 
 
@@ -185,10 +193,15 @@ def main() -> int:
             continue
 
         t0 = time.time()
-        produced = runner(cfg, groups, refs, out_dir)
+        try:
+            produced = runner(cfg, groups, refs, out_dir)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[x] 配置 {name} 失败：{exc}")
+            logging.exception("配置 %s 失败", name)
+            continue
         elapsed = time.time() - t0
         audio_seconds = 0.0
-        for path in produced:
+        for _speaker, path in produced:
             if path.exists():
                 audio, sr = read_wav_mono(path)
                 audio_seconds += len(audio) / sr
