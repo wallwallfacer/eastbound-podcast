@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
+
+os.environ.setdefault("PODCASTDUB_DISABLE_MP", "1")
 
 from podcast_dub.config import Glossary, Settings, load_glossary
 from podcast_dub.db import Database
@@ -71,6 +74,11 @@ def make_ctx(cfg, db, glossary):
         )
 
     return _make
+
+
+@pytest.fixture()
+def ctx(make_ctx):
+    return make_ctx()
 
 
 @pytest.fixture()

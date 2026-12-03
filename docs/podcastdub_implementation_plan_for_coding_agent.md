@@ -1,4 +1,4 @@
-# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.3.1
+# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.3.3
 
 > **给实现模型（Coding Agent）的执行协议**：
 > 1. **严格按 Milestone 顺序执行（M0 → M10）**，禁止跳步，禁止一次性盲写全部文件。
@@ -12,6 +12,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.3.3 | 2026-12-04 | 新增 **M11 S5 提速与音质门禁**（批处理 + 说话人级并行 + 客观音质指标 + 真机基准定参），并在**全集（~70 分钟）**上做端到端验收；执行协议第 5 条更新为「全集冒烟由本计划执行」。 |
 | 0.3.0 | 2026-12-02 | 与 SPEC v0.3.0（紧凑中文时间轴）对齐：M6 改为「中文独立时间轴 + 混音 + 字幕」，删除三级对齐/变速/视频封装验收项；M5 删除压缩重译；M1 改为恒取音轨；新增 **M10 时间轴改造（v0.3.0 增量交付）** 及其验收命令；M9 文档一致性校验命令同步。 |
 | 0.1.0 | 2026-11-28 | 初稿：M0–M8 里程碑与验收命令。 |
 | 0.2.1 | 2026-12-01 | 与 SPEC v0.2.1（实现校准）对齐：M0 增 `utils/hfmodels.py`、`.gitignore`、`README.md`；M2 明确 `diarization.engine` 双路径（pyannote / 声纹嵌入）与 2s 短窗 + 全局 KMeans；M2 判据新增“跨块标签对齐”与“块缓存续跑”；M8 增 `--section` 片段下载与 `retry --until` + 下游产物清理；新增「实施结果」一节回填真机实测数据。 |
@@ -501,3 +502,90 @@ ls workspace/<id>/work/download_meta.json
 | `uv run pytest -q` | **103 passed**（新增 17 个下载用例 + doctor/来源用例更新） |
 | `dub doctor` | `yt_dlp` PASS `2026.11.23`；「下载凭证」WARN（未配置 cookie，属预期） |
 | 历史 DB | `episodes.cookies_mode` 幂等加列成功，既有行 `NULL`，数据无损 |
+
+---
+
+## Milestone 11：S5 提速与音质门禁（v0.3.3 增量交付）
+
+### 目标
+
+把 1 小时单集约 4–5 小时的 S5 压到实测最优，且**音色保真度不下降**（有客观指标佐证），最后在该播客**全集**上跑通。
+
+### 需要修改 / 新增的文件
+
+| 文件 | 变更 |
+| :--- | :--- |
+| `src/podcast_dub/interfaces/tts.py` | 新增 `TTSItem` 与 `BatchTTSEngine`（可选能力协议，不破坏既有 Mock） |
+| `src/podcast_dub/engines/qwen3_mlx_tts.py` | 新增 `synthesize_batch`（`batch_generate` + `sequence_idx` 归位）；抽出 `max_tokens_for()` |
+| `src/podcast_dub/engines/tts_batch_runner.py`（新增） | `TurnJob`、`chunked`、`synthesize_group`（分批/QC/单句重试/批失败退化）、`worker_main`（spawn 入口） |
+| `src/podcast_dub/stages/s5_tts.py` | 分组→分批→并行 worker→合并 shard→写 `tts_quality.json`；`PODCASTDUB_DISABLE_MP` 与注入引擎强制单进程 |
+| `src/podcast_dub/utils/quality.py`（新增） | `median_f0`/`frame_f0`/`iqr`/`cosine`/`evaluate_tts_quality` |
+| `src/podcast_dub/config.py`、`config/settings.yaml` | `tts.batch_size` / `parallel_workers` / `batch_fallback_to_single` / `worker_stall_timeout_sec` / `tts.quality.*` |
+| `src/podcast_dub/models.py` | `TTSChunkResult` 增 `speaker_similarity` / `f0_median` |
+| `scripts/bench_tts_speed.py`（新增） | `single,b2,b4,b8,par2` 真机基准 + 采用规则（`SPEC §11 #50`） |
+| `tests/test_tts_quality.py`、`tests/test_tts_batch.py`（新增） | 19 个离线用例 |
+
+### 关键实现注意点
+
+1. **批处理只在同一说话人内**：`batch_generate` 要求整批共用一个 `ref_audio/ref_text`（`SPEC §5.7a`）。
+2. **组内按 `len(tts_text)` 升序**分批，减少 padding 浪费；尾批只剩 1 句时走单句路径。
+3. **QC 语义不变**：批内逐句质检；失败句只换 seed 单句重试（`SPEC §5.2/5.3`）。
+4. **并行度上限** = `min(tts.parallel_workers, 说话人数)`；单说话人自动退化为单进程。
+5. **合并去重**：`tts_manifest.jsonl` + 各 shard 按 `turn_id` 合并（末次为准）后原子重写，shard 清空。
+6. **测试绝不加载真模型**：`tests/conftest.py` 设 `PODCASTDUB_DISABLE_MP=1`；注入引擎时强制单进程。
+7. **不碰采样参数**：temperature/top_k/top_p/参考音长度一律保持库默认与现有实现。
+
+### 验收命令与通过标准
+
+```bash
+uv run pytest -q                                   # 全绿（含新增 19 例），且日志中无模型下载
+uv run dub doctor                                  # 无 FAIL
+W=$(uv run dub add "<全集 URL>" --json | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["episode_id"])')
+uv run dub run --until s4                          # S1–S4 完成，记录句数与耗时
+uv run python scripts/bench_tts_speed.py --episode-id "$W" --turns 12 --configs single,b2,b4,b8,par2
+uv run dub run --id "$W"                           # 按基准建议回写 settings 后跑完整链路
+uv run dub status "$W" && ls -lh "workspace/$W/dist"
+```
+
+通过标准：
+1. 全部离线测试通过，测试日志中**不出现**模型下载/真机 TTS。
+2. `bench_tts_speed.py` 输出 5 组真实数字，并按 `SPEC §11 #50` 给出建议值；`settings.yaml` 回写该值。
+3. 全集 `dist/` 产出 7 件套（`episode_zh.mp3`、3 份 SRT、`subtitles_bilingual.ass`、`transcript.md`、`shownotes.md`），mp3 时长 ≈ 原时长 ±10%，响度 −16 LUFS ±1。
+4. `work/tts_quality.json` 存在，两个说话人 `sim_mean` 相对 `single` 基线下降 ≤ 0.03。
+5. `dub status` 的 S5 行能看到 `batch_size` / `workers` / `quality` 摘要。
+
+### 实测结果（2026-12-04，M3 Pro 18GB，全集 69.7 分钟 / 388 句 / 2 说话人）
+
+**基准（同一批 24 句，每说话人 12 句）**
+
+| 配置 | 墙钟 | 句均 | RTF | 加速 | `sim_mean` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `single` | 125.2s | 5.2s | 0.92 | 1.00× | 0.639 |
+| `b2` | 85.7s | 3.6s | 0.64 | 1.46× | 0.610 |
+| `b4` | 73.9s | 3.1s | 0.52 | 1.69× | 0.633 |
+| **`b8`（采纳）** | **59.8s** | **2.5s** | **0.44** | **2.09×** | 0.631 |
+| `par2` | 129.4s | 5.4s | 0.90 | 0.97× | 0.633 |
+
+采用规则判定：`batch_size=8`（`59.8 ≤ 125.2×0.6`、`0.631 ≥ 0.639−0.03`、`f0_iqr` 不劣化）；`parallel_workers=1`（`129.4 > 125.2×0.75`）。
+
+**全集端到端**
+
+| 阶段 | 实测 |
+| :--- | ---: |
+| S1 下载 + 标准化（仅音轨） | 207.3s |
+| S2 分离 + 转写 + 说话人（1324 段 / 2 人） | 665.6s |
+| S3 参考音 | 0.7s（11.84s / 11.90s） |
+| S4 翻译（388 turn / 16459 字） | 414.3s |
+| **S5 合成（batch=8，388 句，QC 失败 0）** | **870.6s（2.24s/句，`rtf_avg=0.397`）** |
+| S6 时间轴 + 混音 + 字幕 | 184.0s（mp3 2699.7s，`length_ratio=0.646`） |
+| S7 归档 | < 1s |
+
+产物：`dist/` 7 件套齐全（`episode_zh.mp3` 62MB / **−16.27 LUFS**、3 份 SRT、`subtitles_bilingual.ass`、`transcript.md`、`shownotes.md`）。
+
+音质：`work/tts_quality.json` → `SPEAKER_00` `sim_mean=0.684 / f0_iqr=10.67Hz`，`SPEAKER_01` `sim_mean=0.614 / f0_iqr=11.01Hz`；两侧 `sim_p10` 均 > 0.55，仅各 2 句低于 0.45 告警线（记 flag，不阻断）。
+
+**与计划预期的偏差（如实记录）**
+
+1. **双进程没有任何收益（0.97×）**：两个 MLX 进程共享同一 GPU 的显存带宽，互相拖慢；已在 SPEC 注明默认 `parallel_workers: 1`。
+2. **历史「22–40s/句」的观测被推翻**：那是 60–180s 片段试跑的数字，固定开销（加载/JIT 预热/上一阶段 torch 常驻）摊不平；完整单集单句基线实为 5.2s/句。因此「1 小时单集 4–5 小时」的旧结论一并作废，实际单句约 34 分钟、`batch_size=8` 约 15 分钟。
+3. 基准脚本首版把两个说话人的 F0 合并统计，`f0_iqr` 虚高到 50–63Hz；已改为按说话人分别统计取平均（采用规则本身对比的是同口径数字，结论不受影响）。

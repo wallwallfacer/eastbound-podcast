@@ -103,6 +103,9 @@ class TTSChunkResult(BaseModel):
     # "compressed" 是 v0.2.x 遗留值（v0.3.0 起不再产生），保留以兼容旧 workspace 的续跑
     qc_status: Literal["pass", "regen", "compressed", "failed"] = "pass"
     qc_flags: list[str] = Field(default_factory=list)
+    # 音质客观指标（v0.3.3 起，抽样计算；旧清单缺失时为 None）
+    speaker_similarity: float | None = None
+    f0_median: float | None = None
 
 
 class TTSManifest(BaseModel):

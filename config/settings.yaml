@@ -114,6 +114,16 @@ tts:
   max_internal_silence_sec: 2.0
   cache_clear_interval: 50
   seed: 42
+  # 提速旋钮（v0.3.3）：同一说话人批处理 + 说话人级并行进程
+  batch_size: 8
+  parallel_workers: 1
+  batch_fallback_to_single: true
+  worker_stall_timeout_sec: 600
+  quality:
+    enabled: true
+    sample_turns: 40
+    similarity_warn: 0.45
+    f0_iqr_warn_hz: 30.0
 
 mastering:
   min_turn_gap_sec: 0.20

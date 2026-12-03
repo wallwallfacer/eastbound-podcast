@@ -1,0 +1,87 @@
+2026-12-04 01:38:28,591 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:38:29,003 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/agent-harnesses "HTTP/1.1 404 Not Found"
+2026-12-04 01:38:29,093 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+[i] 抽到 24 句 / 2 个说话人：['SPEAKER_00=12', 'SPEAKER_01=12']
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 1352.42it/s]
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+2026-12-04 01:38:33,931 INFO TTS 模型加载完成
+/Users/tao.xu/repos/open-source/eastbound-podcast/.trees/tts-speed/.venv/lib/python3.12/site-packages/pyannote/audio/core/io.py:212: UserWarning: torchaudio._backend.list_audio_backends has been deprecated. This deprecation is part of a large refactoring effort to transition TorchAudio into a maintenance phase. The decoding and encoding capabilities of PyTorch for both audio and video are being consolidated into TorchCodec. Please see https://github.com/pytorch/audio/issues/3902 for more information. It will be removed from the 2.9 release. 
+  torchaudio.list_audio_backends()
+2026-12-04 01:40:37,681 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:40:38,009 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+[single] 125.2s / 24 句 = 5.2s/句 (RTF 0.922, 加速 1.0x, sim 0.6392, f0iqr 52.37)
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 3334.10it/s]
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+2026-12-04 01:40:39,210 INFO TTS 模型加载完成
+2026-12-04 01:42:05,653 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:42:06,017 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+[b2] 85.7s / 24 句 = 3.6s/句 (RTF 0.641, 加速 1.46x, sim 0.6099, f0iqr 63.05)
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 3157.17it/s]
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+2026-12-04 01:42:07,258 INFO TTS 模型加载完成
+2026-12-04 01:43:21,689 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:43:22,033 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+[b4] 73.9s / 24 句 = 3.1s/句 (RTF 0.516, 加速 1.69x, sim 0.6325, f0iqr 49.34)
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 1017.13it/s]
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+2026-12-04 01:43:23,276 INFO TTS 模型加载完成
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+[b8] 59.8s / 24 句 = 2.5s/句 (RTF 0.439, 加速 2.09x, sim 0.6311, f0iqr 62.92)
+2026-12-04 01:44:24,206 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:44:24,206 INFO 加载 TTS 模型 mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16 ...
+2026-12-04 01:44:24,527 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/agent-harnesses "HTTP/1.1 404 Not Found"
+2026-12-04 01:44:24,528 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/agent-harnesses "HTTP/1.1 404 Not Found"
+2026-12-04 01:44:24,607 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+2026-12-04 01:44:24,608 INFO HTTP Request: GET https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfaceml/remote--huggingface/api/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16/revision/main "HTTP/1.1 200 OK"
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 4996.19it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 4987.28it/s]
+
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[transformers] You are using a model of type `qwen3_tts` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+2026-12-04 01:44:29,381 INFO TTS 模型加载完成
+2026-12-04 01:44:29,399 INFO TTS 模型加载完成
+2026-12-04 01:44:48,376 INFO [SPEAKER_00] tts 0 1.76s
+2026-12-04 01:44:48,424 INFO [SPEAKER_00] tts 27 2.80s
+2026-12-04 01:44:48,424 INFO [SPEAKER_00] tts 63 5.92s
+2026-12-04 01:44:48,424 INFO [SPEAKER_00] tts 92 2.32s
+2026-12-04 01:45:15,688 INFO [SPEAKER_00] tts 147 5.60s
+2026-12-04 01:45:15,690 INFO [SPEAKER_00] tts 170 4.64s
+2026-12-04 01:45:15,690 INFO [SPEAKER_00] tts 209 12.96s
+2026-12-04 01:45:15,690 INFO [SPEAKER_00] tts 253 6.96s
+2026-12-04 01:45:34,005 INFO [SPEAKER_00] tts 284 4.56s
+2026-12-04 01:45:34,009 INFO [SPEAKER_00] tts 324 1.68s
+2026-12-04 01:45:34,009 INFO [SPEAKER_00] tts 353 0.48s
+2026-12-04 01:45:34,009 INFO [SPEAKER_00] tts 387 0.96s
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+2026-12-04 01:46:00,841 INFO [SPEAKER_01] tts 1 12.16s
+2026-12-04 01:46:00,851 INFO [SPEAKER_01] tts 39 3.68s
+2026-12-04 01:46:00,851 INFO [SPEAKER_01] tts 72 6.48s
+2026-12-04 01:46:00,851 INFO [SPEAKER_01] tts 110 6.16s
+2026-12-04 01:46:16,122 INFO [SPEAKER_01] tts 139 5.52s
+2026-12-04 01:46:16,122 INFO [SPEAKER_01] tts 183 8.08s
+2026-12-04 01:46:16,122 INFO [SPEAKER_01] tts 211 5.52s
+2026-12-04 01:46:16,122 INFO [SPEAKER_01] tts 243 8.00s
+2026-12-04 01:46:31,674 INFO [SPEAKER_01] tts 279 7.28s
+2026-12-04 01:46:31,675 INFO [SPEAKER_01] tts 314 8.16s
+2026-12-04 01:46:31,675 INFO [SPEAKER_01] tts 349 8.16s
+2026-12-04 01:46:31,675 INFO [SPEAKER_01] tts 386 13.52s
+  Initialized encoder codebooks
+Loaded speech tokenizer from /Users/tao.xu/.cache/huggingface/hub/models--mlx-community--Qwen3-TTS-12Hz-1.7B-Base-bf16/snapshots/f64c26373f34f2e92084cac9b26f5ced3d6d790f/speech_tokenizer
+[par2] 129.4s / 24 句 = 5.4s/句 (RTF 0.902, 加速 0.97x, sim 0.6325, f0iqr 49.34)
+
+| 配置 | 句子 | 墙钟(s) | 句均(s) | RTF | 加速 | sim_mean | f0_iqr |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| single | 24 | 125.2 | 5.2 | 0.922 | 1.0x | 0.6392 | 52.37 |
+| b2 | 24 | 85.7 | 3.6 | 0.641 | 1.46x | 0.6099 | 63.05 |
+| b4 | 24 | 73.9 | 3.1 | 0.516 | 1.69x | 0.6325 | 49.34 |
+| b8 | 24 | 59.8 | 2.5 | 0.439 | 2.09x | 0.6311 | 62.92 |
+| par2 | 24 | 129.4 | 5.4 | 0.902 | 0.97x | 0.6325 | 49.34 |
+
+建议：tts.batch_size=8  tts.parallel_workers=1

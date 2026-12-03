@@ -1,0 +1,122 @@
+01:06:03 INFO     === s1_ingest 开始 ===                                        
+01:09:26 INFO     下载完成：raw_media.mp4（64.7 MiB，200.2s，凭证=none）        
+01:09:31 INFO     Stage1 完成：has_video=False 时长=4183.6s                     
+         INFO     === s1_ingest 完成（207.3s）===                               
+         INFO     === s2_asr_diarize 开始 ===                                   
+         INFO     Demucs 运行（device=mps）...                                  
+python(65793) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+python(65808) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+python(65810) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+01:16:07 WARNING  字幕不可用，回退 Whisper：no_caption_file                     
+01:16:09 INFO     Whisper 转写：audio_vocals_16k.wav                            
+         INFO     HTTP Request: GET                                             
+                  https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfa
+                  ceml/remote--huggingface/api/agent-harnesses "HTTP/1.1 404 Not
+                  Found"                                                        
+         INFO     HTTP Request: GET                                             
+                  https://artifacts.gitlab.myteksi.net/artifactory/api/huggingfa
+                  ceml/remote--huggingface/api/models/mlx-community/whisper-larg
+                  e-v3-turbo/revision/main "HTTP/1.1 200 OK"                    
+Fetching 4 files:   0%|          | 0/4 [00:00<?, ?it/s]Fetching 4 files: 100%|██████████| 4/4 [00:00<00:00, 385.20it/s]
+python(65843) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+python(65844) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+/Users/tao.xu/repos/open-source/eastbound-podcast/.trees/tts-speed/.venv/lib/python3.12/site-packages/pyannote/audio/core/io.py:212: UserWarning: torchaudio._backend.list_audio_backends has been deprecated. This deprecation is part of a large refactoring effort to transition TorchAudio into a maintenance phase. The decoding and encoding capabilities of PyTorch for both audio and video are being consolidated into TorchCodec. Please see https://github.com/pytorch/audio/issues/3902 for more information. It will be removed from the 2.9 release. 
+  torchaudio.list_audio_backends()
+[s2] diarize chunk 1/8
+python(68032) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+01:20:36 INFO     Stage2 完成：1324 段 / 2 说话人 / device=cpu                  
+         INFO     === s2_asr_diarize 完成（665.6s）===                          
+         INFO     === s3_ref_mining 开始 ===                                    
+01:20:37 INFO     参考音 SPEAKER_00：11.8s score=1.27                           
+         INFO     参考音 SPEAKER_01：11.9s score=1.28                           
+         INFO     === s3_ref_mining 完成（0.7s）===                             
+         INFO     === s4_translate 开始 ===                                     
+         INFO     意群合并：1324 段 -> 388 turn                                 
+python(68066) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+python(68067) MallocStackLogging: can't turn off malloc stack logging because it was not enabled.
+01:20:52 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+         INFO     Pass1 建档完成：23岁前OpenAI研究员Will                        
+                  DePue谈AI安全、算力竞赛与太阳系新行星                         
+01:21:05 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:21:16 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:21:27 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:21:40 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:21:53 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:22:07 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:22:20 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:22:39 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:22:53 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:23:10 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:23:23 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:23:36 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:23:57 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:24:22 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:24:51 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:25:07 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:25:21 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:25:42 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:25:53 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:26:08 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:26:21 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:26:31 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:26:46 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:26:58 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:27:20 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:27:31 INFO     HTTP Request: POST                                            
+                  https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified
+                  /v1/chat/completions "HTTP/1.1 200 OK"                        
+01:27:32 INFO     Stage4 完成：388 turn / 16459 字                              
+         INFO     === s4_translate 完成（414.3s）===                            
+完成 20261201_fred-new-23-openai-will-depue_2498f6
