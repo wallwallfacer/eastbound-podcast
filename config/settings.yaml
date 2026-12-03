@@ -13,8 +13,18 @@ tools:
 ingest:
   ytdlp_format: "bestaudio[ext=m4a]/bestaudio/best"
   http_timeout_sec: 60
-  user_agent: "PodcastDub/0.2 (+https://github.com/local/podcast-dub)"
+  # null = 不传 --user-agent（由 yt-dlp 按平台选择，写死 UA 反而容易被判异常）
+  user_agent: null
   section: null
+  # 反爬凭证：默认全关，只有显式配置/CLI 旗标才读取浏览器数据
+  cookies_from_browser: null   # "chrome" / "chrome:Profile 1" / "safari"
+  cookies_file: null           # Netscape cookies.txt 路径
+  download_timeout_sec: 1800
+  download_retries: 3
+  socket_timeout_sec: 30
+  use_system_proxy: true       # false → yt-dlp 直连（--proxy ""）
+  min_media_bytes: 1048576     # 整集下载体积下限（片段改查时长覆盖率）
+  section_duration_ratio_min: 0.9
 
 asr:
   whisper_model: "mlx-community/whisper-large-v3-turbo"

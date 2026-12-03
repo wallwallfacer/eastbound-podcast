@@ -137,12 +137,15 @@ def probe(path: str | Path) -> dict:
 
 
 def probe_media_streams(path: str | Path) -> dict:
-    """返回 {has_video, duration_sec, width, height}；ID3 内嵌封面不算视频轨。"""
+    """返回 {has_video, has_audio, duration_sec, width, height}；ID3 内嵌封面不算视频轨。"""
     data = probe(path)
     duration = float(data.get("format", {}).get("duration") or 0.0)
     has_video = False
+    has_audio = False
     width = height = 0
     for stream in data.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            has_audio = True
         if stream.get("codec_type") != "video":
             continue
         codec = (stream.get("codec_name") or "").lower()
@@ -168,7 +171,13 @@ def probe_media_streams(path: str | Path) -> dict:
             except (TypeError, ValueError):
                 duration = 0.0
         break
-    return {"has_video": has_video, "duration_sec": duration, "width": width, "height": height}
+    return {
+        "has_video": has_video,
+        "has_audio": has_audio,
+        "duration_sec": duration,
+        "width": width,
+        "height": height,
+    }
 
 
 def media_duration(path: str | Path) -> float:

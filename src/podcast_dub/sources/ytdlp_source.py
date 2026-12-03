@@ -1,32 +1,155 @@
-"""yt-dlp 适配器：YouTube / Apple Podcasts 单集页 / 音频直链（SPEC §5.2 第 3 条）。"""
+"""yt-dlp 适配器：YouTube / X / Apple Podcasts 单集页 / 音频直链（SPEC §5.2 第 3 条）。
+
+下载走子进程 `sys.executable -m yt_dlp`，理由（v0.2.2）：
+  * 可设真实超时并 kill，避免卡死的下载挂住整条流水线；
+  * stderr 可读，失败原因能原样上抛；
+  * argv 是纯数据，可离线单测。
+
+下载后一律经过 `validate_download()` 硬校验（时长/音轨/体积/片段覆盖率），
+让失败点在 S1 就暴露，而不是拖到 S2 才报一句看不懂的 Demucs 错误。
+"""
 
 from __future__ import annotations
 
+import json
 import logging
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 from ..config import Settings
 from ..interfaces.source import SourceAdapter
 from ..models import Chapter, EpisodeMeta, SourceCandidate
-from ..utils.io import make_episode_id
+from ..utils.io import make_episode_id, utcnow_iso
 from ..utils.media import ffmpeg, ffmpeg_toolchain_dir, probe_media_streams
 
 log = logging.getLogger(__name__)
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
+DOWNLOAD_HINTS = """常见原因与处理：
+  1. 平台反爬（YouTube: "Sign in to confirm you're not a bot"）
+     → dub add <url> --cookies-from-browser chrome
+  2. 网络/代理不稳 → 配置 ingest.use_system_proxy: false
+  3. yt-dlp 过旧 → uv pip install -U yt-dlp
+  仍失败可先用 video-download skill 手动下载，再 dub add <本地文件>"""
 
-def parse_section(section: str | None) -> list[dict] | None:
-    """`"14-74"` / `"00:00:14-00:01:14"` -> yt-dlp download_ranges。"""
+
+def parse_section(section: str | None) -> tuple[float, float] | None:
+    """`"14-74"` / `"00:00:14-00:01:14"` -> (start, end)。
+
+    也接受 `"MM:SS-MM:SS"` / `"HH:MM:SS-HH:MM:SS"` 形式的冒号时间。
+    """
     if not section:
         return None
     parts = section.split("-")
     if len(parts) != 2:
-        raise ValueError(f"非法 --section: {section}（应为 start-end，单位秒）")
-    start, end = (float(p) for p in parts)
+        raise ValueError(f"非法 --section: {section}（应为 start-end）")
+    start, end = (_parse_time(p) for p in parts)
     if end <= start:
         raise ValueError(f"--section 结束时间必须大于开始时间: {section}")
-    return [{"start_time": start, "end_time": end}]
+    return start, end
+
+
+def _parse_time(value: str) -> float:
+    value = value.strip()
+    if ":" not in value:
+        return float(value)
+    total = 0.0
+    for chunk in value.split(":"):
+        total = total * 60 + float(chunk)
+    return total
+
+
+def ytdlp_version() -> str:
+    """返回 `yt-dlp --version` 的版本号；不可用时返回空串。"""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (proc.stdout or "").strip() if proc.returncode == 0 else ""
+
+
+def build_args(cfg: Settings, uri: str, output_dir: Path, section: str | None = None) -> list[str]:
+    """构造 `python -m yt_dlp` 的参数（纯函数，可离线单测）。"""
+    ing = cfg.ingest
+    args: list[str] = [
+        "-f",
+        ing.ytdlp_format,
+        "-o",
+        str(Path(output_dir) / "raw_media.%(ext)s"),
+        "--no-playlist",
+        "--write-thumbnail",
+        "--write-info-json",
+        "--no-warnings",
+        "--quiet",
+        "--retries",
+        str(ing.download_retries),
+        "--socket-timeout",
+        str(ing.socket_timeout_sec),
+        "--ffmpeg-location",
+        str(ffmpeg_toolchain_dir(cfg.workspace_dir, cfg.tools.ffmpeg_path)),
+    ]
+    if ing.user_agent:
+        args += ["--user-agent", ing.user_agent]
+    if not ing.use_system_proxy:
+        args += ["--proxy", ""]
+    if ing.cookies_from_browser:
+        args += ["--cookies-from-browser", ing.cookies_from_browser]
+    if ing.cookies_file:
+        args += ["--cookies", ing.cookies_file]
+    rng = parse_section(section or ing.section)
+    if rng:
+        start, end = rng
+        args += ["--download-sections", f"*{start}-{end}", "--force-keyframes-at-cuts"]
+    args.append(uri)
+    return args
+
+
+def validate_download(media: Path, cfg: Settings, section: str | None = None) -> dict:
+    """下载后硬校验；返回 {size_bytes, has_video, has_audio, duration_sec, width, height}。"""
+    size = media.stat().st_size
+    try:
+        probe = probe_media_streams(media)
+    except Exception as exc:  # noqa: BLE001  ffprobe 读不了 = 不是媒体文件
+        raise RuntimeError(
+            f"下载不完整：{media.name} 无法解析为媒体文件（{str(exc).splitlines()[0][:120]}）\n"
+            f"{DOWNLOAD_HINTS}"
+        ) from None
+    if probe["duration_sec"] <= 0:
+        raise RuntimeError(
+            f"下载不完整：{media.name} 时长 {probe['duration_sec']:.1f}s，疑似 CDN 返回了错误页\n"
+            f"{DOWNLOAD_HINTS}"
+        )
+    if not probe["has_audio"]:
+        raise RuntimeError(f"下载结果缺少音轨：{media.name}\n{DOWNLOAD_HINTS}")
+    rng = parse_section(section or cfg.ingest.section)
+    if rng:
+        want = (rng[1] - rng[0]) * cfg.ingest.section_duration_ratio_min
+        if probe["duration_sec"] < want:
+            raise RuntimeError(
+                f"片段下载时长不足：期望 ≥{want:.1f}s，实际 {probe['duration_sec']:.1f}s"
+                f"（下载范围未生效或源不完整）"
+            )
+    elif size < cfg.ingest.min_media_bytes:
+        raise RuntimeError(
+            f"下载文件过小：{size} 字节 < 下限 {cfg.ingest.min_media_bytes} 字节\n{DOWNLOAD_HINTS}"
+        )
+    return {"size_bytes": size, **probe}
+
+
+def write_download_meta(output_dir: Path, record: dict) -> Path:
+    """写 `download_meta.json`：下载溯源（体积/时长/凭证/版本），便于事后排障。"""
+    path = Path(output_dir) / "download_meta.json"
+    payload = {"created_at": utcnow_iso(), **record}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
 
 
 class YtdlpSource(SourceAdapter):  # type: ignore[misc]
@@ -39,7 +162,17 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
     def discover(self, uri: str, latest: int = 1, match: str | None = None) -> list[SourceCandidate]:
         import yt_dlp
 
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": self.cfg.ingest.socket_timeout_sec,
+        }
+        if self.cfg.ingest.cookies_from_browser:
+            opts["cookiesfrombrowser"] = (self.cfg.ingest.cookies_from_browser,)
+        if self.cfg.ingest.cookies_file:
+            opts["cookiefile"] = self.cfg.ingest.cookies_file
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(uri, download=False)
         if info.get("_type") == "playlist":
             entries = [e for e in info.get("entries") or [] if e]
@@ -65,21 +198,40 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
         return out
 
     def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta:
-        import yt_dlp
-
+        output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        opts = self.build_opts(output_dir)
+        started = time.time()
+        argv = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            *build_args(self.cfg, candidate.source_uri, output_dir),
+        ]
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self.cfg.ingest.download_timeout_sec,
+                cwd=str(output_dir),
+            )
+        except subprocess.TimeoutExpired:
+            self._cleanup_partials(output_dir)
+            raise RuntimeError(
+                f"下载超时（>{self.cfg.ingest.download_timeout_sec}s）：{candidate.source_uri}\n"
+                f"{DOWNLOAD_HINTS}"
+            ) from None
+        if proc.returncode != 0:
+            self._cleanup_partials(output_dir)
+            tail = "\n".join((proc.stderr or "").strip().splitlines()[-12:])
+            raise RuntimeError(f"yt-dlp 下载失败（退出码 {proc.returncode}）：\n{tail}\n{DOWNLOAD_HINTS}")
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(candidate.source_uri, download=True)
-
+        elapsed = time.time() - started
         media = self._find_media(output_dir)
         if media is None:
-            raise RuntimeError(f"yt-dlp 未产出媒体文件：{output_dir}")
-
-        # v0.3.0 起只产出音频：下载恒取音轨，has_video 仅记录来源信息（SPEC §5.1）
-        probe = probe_media_streams(media)
-        has_video = bool(probe["has_video"])
+            raise RuntimeError(f"yt-dlp 未产出媒体文件：{output_dir}\n{DOWNLOAD_HINTS}")
+        probe = validate_download(media, self.cfg)
+        info = self._load_info(output_dir)
 
         cover = self._ensure_cover(output_dir)
         title = candidate.title_en or info.get("title") or media.stem
@@ -87,7 +239,7 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
         if upload_date and len(upload_date) == 8:
             upload_date = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
 
-        return EpisodeMeta(
+        meta = EpisodeMeta(
             episode_id=make_episode_id(title, candidate.source_uri, upload_date),
             source_uri=candidate.source_uri,
             source_type="url",
@@ -99,34 +251,49 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
             duration_sec=float(probe["duration_sec"] or candidate.duration_sec or info.get("duration") or 0.0),
             description_en=candidate.description_en or info.get("description") or "",
             original_chapters=self._chapters(info),
-            has_video=has_video,
+            has_video=bool(probe["has_video"]),
             raw_media_path=str(media),
             cover_path=str(cover) if cover else None,
         )
+        write_download_meta(
+            output_dir,
+            {
+                "adapter": "ytdlp",
+                "source_uri": candidate.source_uri,
+                "section": (self.cfg.ingest.section or None),
+                "format": self.cfg.ingest.ytdlp_format,
+                "cookies_mode": cookies_mode_label(self.cfg),
+                "ytdlp_version": ytdlp_version(),
+                "size_bytes": probe["size_bytes"],
+                "duration_sec": probe["duration_sec"],
+                "has_audio": probe["has_audio"],
+                "has_video": probe["has_video"],
+                "elapsed_sec": round(elapsed, 2),
+            },
+        )
+        log.info(
+            "下载完成：%s（%.1f MiB，%.1fs，凭证=%s）",
+            media.name,
+            probe["size_bytes"] / 1024 / 1024,
+            elapsed,
+            cookies_mode_label(self.cfg),
+        )
+        return meta
 
     # -- helpers --------------------------------------------------------
-    def build_opts(self, output_dir: Path) -> dict:
-        """构造 yt-dlp 参数：恒取音轨，不下载视频流（SPEC §5.1）。"""
-        fmt = self.cfg.ingest.ytdlp_format
-        ranges = parse_section(self.cfg.ingest.section)
-        opts: dict = {
-            "format": fmt,
-            "outtmpl": str(output_dir / "raw_media.%(ext)s"),
-            "writethumbnail": True,
-            "writeinfojson": True,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "ffmpeg_location": str(
-                ffmpeg_toolchain_dir(self.cfg.workspace_dir, self.cfg.tools.ffmpeg_path)
-            ),
-            "retries": 3,
-            "http_headers": {"User-Agent": self.cfg.ingest.user_agent},
-        }
-        if ranges:
-            opts["download_ranges"] = lambda info, ydl: ranges  # noqa: ARG005
-            opts["force_keyframes_at_cuts"] = True
-        return opts
+    @staticmethod
+    def _cleanup_partials(output_dir: Path) -> None:
+        for part in output_dir.glob("raw_media.*.part"):
+            part.unlink(missing_ok=True)
+
+    @staticmethod
+    def _load_info(output_dir: Path) -> dict:
+        for path in sorted(output_dir.glob("raw_media*.info.json")):
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+        return {}
 
     @staticmethod
     def _find_media(output_dir: Path) -> Path | None:
@@ -174,3 +341,27 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
             except Exception:  # noqa: BLE001
                 continue
         return chapters
+
+
+def cookies_mode_label(cfg: Settings) -> str:
+    """凭证的人类可读标签，写进日志与 download_meta.json。"""
+    if cfg.ingest.cookies_from_browser:
+        return f"browser:{cfg.ingest.cookies_from_browser}"
+    if cfg.ingest.cookies_file:
+        return f"file:{cfg.ingest.cookies_file}"
+    return "none"
+
+
+def apply_cookies_mode(cfg: Settings, mode: str | None) -> None:
+    """把 episode 级的 cookies_mode 覆盖到运行时配置（`browser:x` / `file:/p`）。"""
+    if not mode:
+        return
+    kind, _, value = mode.partition(":")
+    if not value:
+        return
+    if kind == "browser":
+        cfg.ingest.cookies_from_browser = value
+        cfg.ingest.cookies_file = None
+    elif kind == "file":
+        cfg.ingest.cookies_file = value
+        cfg.ingest.cookies_from_browser = None

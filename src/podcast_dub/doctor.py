@@ -57,11 +57,33 @@ def check_rubberband() -> CheckResult:
 
 
 def check_ytdlp() -> CheckResult:
+    from .sources.ytdlp_source import ytdlp_version
+
     try:
-        module = importlib.import_module("yt_dlp")
-        return CheckResult("yt_dlp 模块", PASS, getattr(module, "version", None).__version__ if hasattr(module, "version") else "ok")
+        importlib.import_module("yt_dlp")
     except Exception as exc:  # noqa: BLE001
-        return CheckResult("yt_dlp 模块", FAIL, str(exc)[:120])
+        return CheckResult("yt_dlp", FAIL, f"未安装：{str(exc)[:100]}")
+    version = ytdlp_version()
+    if not version:
+        return CheckResult("yt_dlp", FAIL, "模块可导入但 `-m yt_dlp --version` 失败")
+    return CheckResult("yt_dlp", PASS, version)
+
+
+def check_download_auth(cfg: Settings) -> CheckResult:
+    """反爬凭证状态：未配置是 WARN（不影响普通 URL），配置了但文件不存在是 FAIL。"""
+    ing = cfg.ingest
+    if ing.cookies_from_browser:
+        return CheckResult("下载凭证", PASS, f"browser:{ing.cookies_from_browser}")
+    if ing.cookies_file:
+        path = Path(ing.cookies_file).expanduser()
+        if not path.exists():
+            return CheckResult("下载凭证", FAIL, f"cookie 文件不存在：{path}")
+        return CheckResult("下载凭证", PASS, f"file:{path}")
+    return CheckResult(
+        "下载凭证",
+        WARN,
+        "未配置 cookie（YouTube 反爬时加 --cookies-from-browser chrome）",
+    )
 
 
 def check_imports() -> CheckResult:
@@ -154,6 +176,7 @@ def run_checks(cfg: Settings, deep: bool = False) -> list[CheckResult]:
         check_ffmpeg(cfg),
         check_rubberband(),
         check_ytdlp(),
+        check_download_auth(cfg),
         check_imports(),
         check_env(cfg),
         check_disk(cfg),

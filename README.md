@@ -109,6 +109,33 @@ ZH  ┃███┃ ␣0.6s ┃████┃ ␣0.2s ┃██████┃
 > ⚠️ **S5 是当前瓶颈**：`mlx-audio` 的 Qwen3-TTS 每次 `generate()` 约 25–40s（模型自报 RTF 0.05–0.24，开销在库内部）。
 > 1 小时单集大约需要 2.5–4 小时。Phase 2 优化方向：长度分桶批处理、`stream=True` 固定上下文、换 0.6B 模型、先出字幕稿再夜间跑 TTS。
 
+## 下载被反爬拦住怎么办
+
+YouTube 等平台会返回 `Sign in to confirm you're not a bot`。PodcastDub 的下载失败信息会直接给出三条处理路径：
+
+```bash
+# 1. 用浏览器已登录的 cookie（推荐；只在显式传旗标时才读取浏览器数据）
+uv run dub add "<url>" --cookies-from-browser chrome
+
+# 2. 用导出的 cookies.txt
+uv run dub add "<url>" --cookies ~/cookies.txt
+
+# 3. 或者先手动下载，再交给 dub 处理本地文件
+uv run dub add /path/to/video.mp4
+```
+
+其它相关配置（`config/settings.yaml`）：
+
+| 键 | 默认 | 说明 |
+| :--- | :--- | :--- |
+| `ingest.cookies_from_browser` / `cookies_file` | `null` | 反爬凭证；`dub add` 的旗标会按集写入 `episodes.cookies_mode` |
+| `ingest.user_agent` | `null` | `null` = 不覆盖，由 yt-dlp 按平台选择（写死 UA 反而容易被判异常） |
+| `ingest.download_timeout_sec` | `1800` | 下载子进程超时，超时后 kill 并清理 `.part` |
+| `ingest.use_system_proxy` | `true` | 公司代理截断 CDN 时改 `false` 直连 |
+| `ingest.min_media_bytes` | `1048576` | 整集下载体积下限（片段改查时长覆盖率） |
+
+每次下载成功都会写 `work/download_meta.json`（体积/时长/凭证/yt-dlp 版本/耗时），排障时先看它。
+
 ## 依赖与环境注意
 
 - `ffmpeg` 需要带 `loudnorm` 与 `h264_videotoolbox`（`doctor` 会校验）。若系统 ffmpeg 是精简构建，
@@ -120,7 +147,7 @@ ZH  ┃███┃ ␣0.6s ┃████┃ ␣0.2s ┃██████┃
 ## 测试
 
 ```bash
-uv run pytest -q            # 86 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
+uv run pytest -q            # 103 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
 ```
 
 真机端到端冒烟（需要下载模型与真实 key）由用户执行：`bash scripts/smoke_90s.sh --url <链接> --section 14-74`。

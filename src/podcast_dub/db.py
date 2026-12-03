@@ -57,11 +57,26 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "render_video": "INTEGER NOT NULL DEFAULT 0",
         "diarize_device": "TEXT",
         "publish_status": "TEXT NOT NULL DEFAULT 'none'",
+        # v0.2.2：反爬凭证（None / browser:<spec> / file:<path>）
+        "cookies_mode": "TEXT",
     },
     "stage_runs": {},
 }
 
-METRIC_KEYS = ("elapsed_sec", "retries", "turns", "words", "rtf_avg", "peak_mem_mb", "device", "length_ratio")
+METRIC_KEYS = (
+    "elapsed_sec",
+    "retries",
+    "turns",
+    "words",
+    "rtf_avg",
+    "peak_mem_mb",
+    "device",
+    "length_ratio",
+    "size_bytes",
+    "download_elapsed_sec",
+    "ytdlp_version",
+    "cookies_mode",
+)
 
 
 class Database:
@@ -114,7 +129,9 @@ class Database:
             rows = self.conn.execute("SELECT * FROM episodes ORDER BY created_at ASC").fetchall()
         return [dict(r) for r in rows]
 
-    def insert_episode(self, meta: EpisodeMeta, workspace_path: str) -> bool:
+    def insert_episode(
+        self, meta: EpisodeMeta, workspace_path: str, cookies_mode: str | None = None
+    ) -> bool:
         """返回 True 表示新插入；False 表示 source_uri 已存在（不静默，调用方需打印既有 id）。"""
         now = utcnow_iso()
         try:
@@ -123,8 +140,8 @@ class Database:
                 INSERT INTO episodes (
                     episode_id, source_type, source_uri, feed_url, rss_item_guid, title_en,
                     channel_name, duration_sec, has_video, render_video, status, current_stage,
-                    workspace_path, publish_status, rss_guid, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    workspace_path, publish_status, rss_guid, cookies_mode, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     meta.episode_id,
@@ -142,6 +159,7 @@ class Database:
                     workspace_path,
                     "none",
                     meta.episode_id,
+                    cookies_mode,
                     now,
                     now,
                 ),
@@ -172,6 +190,7 @@ class Database:
             "feed_url",
             "rss_item_guid",
             "rss_guid",
+            "cookies_mode",
         }
         sets = {k: v for k, v in fields.items() if k in allowed}
         if not sets:

@@ -1,4 +1,4 @@
-# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.3.0
+# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.3.1
 
 > **给实现模型（Coding Agent）的执行协议**：
 > 1. **严格按 Milestone 顺序执行（M0 → M10）**，禁止跳步，禁止一次性盲写全部文件。
@@ -421,7 +421,7 @@ bash scripts/smoke_90s.sh --url "<英文访谈链接>" --section 14-254
 
 | 阶段 | 60s 片段实测 | 备注 |
 | :--- | :--- | :--- |
-| S1 ingest | 24.6s（含 18MB 下载） | yt-dlp `download_ranges` 片段下载，`has_video=True` |
+| S1 ingest | 24.6s（含 18MB 下载） | yt-dlp `--download-sections` 片段下载，`has_video=True` |
 | S2 分离+转写+分离 | 23.0s | Demucs MPS ~10s；whisper-large-v3-turbo ~10s；wespeaker 2s 短窗嵌入 + 全局 KMeans → 2 说话人 |
 | S3 参考音 | <1s | 两说话人各得参考音（13.1s / 5.1s） |
 | S4 翻译 | 17.8s | Pass1 建档 + Pass2 批翻译，7 turn / 283 字，无 `trimmed` |
@@ -462,3 +462,42 @@ bash scripts/smoke_90s.sh --url "<英文访谈链接>" --section 14-254
 5. Homebrew 的 ffmpeg 精简构建缺 `ass`/`subtitles` 滤镜 → `tools.ffmpeg_path=auto` 自动改用 `imageio-ffmpeg` 静态构建（含 libass），并为 yt-dlp 建 `workspace/.bin/{ffmpeg,ffprobe}` 稳定软链。
 6. loudnorm 两遍法的 JSON 带 `[Parsed_loudnorm_0 @ ...]` 前缀导致解析失败（linear=true 用默认 measured 值 → 增益 0，成品只有 -24.5 LUFS）→ 改正则抽取字段，成品回到 -16.4 LUFS。
 7. `dub retry --from` 只重置 DB 不删产物 → `is_complete` 短路使重跑无效；新增 `stages/base.py::clean_from` 清理下游产物（并支持 `--until`）。
+
+
+---
+
+## v0.3.1 下载加固（借鉴 `video-download` skill）
+
+范围 = P0+P1：cookie 支持、停止覆盖 UA、下载后硬校验、真超时、doctor 真实检查、溯源 sidecar、代理开关。
+**不做**：Playwright 多平台抓取（抖音/小红书/视频号）、`+faststart`、文件名去重、URL token 脱敏。
+
+### 改动清单
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `config/settings.yaml` / `config.py::IngestCfg` | `user_agent` 默认改 `null`；新增 `cookies_from_browser` / `cookies_file` / `download_timeout_sec` / `download_retries` / `socket_timeout_sec` / `use_system_proxy` / `min_media_bytes` / `section_duration_ratio_min` |
+| `sources/ytdlp_source.py` | 下载改子进程 `sys.executable -m yt_dlp`；新增纯函数 `build_args()`、`validate_download()`、`write_download_meta()`、`ytdlp_version()`、`apply_cookies_mode()`；失败信息内联三条可操作提示 |
+| `utils/media.py` | `probe_media_streams()` 增加 `has_audio` |
+| `db.py` | `episodes.cookies_mode`（幂等迁移 + `update_episode` 白名单 + `insert_episode` 参数）；`METRIC_KEYS` 增加 `size_bytes` / `download_elapsed_sec` / `ytdlp_version` / `cookies_mode` |
+| `cli.py` | `dub add --cookies-from-browser/--cookies`（互斥、文件不存在即失败），入队时落库 |
+| `stages/s1_ingest.py` | 读 episode 级 `cookies_mode` 覆盖配置；把下载指标写进 `metrics_json` |
+| `doctor.py` | `yt_dlp` 检查改为真实 `-m yt_dlp --version`；新增「下载凭证」行（未配置 WARN、文件缺失 FAIL） |
+| `tests/test_ytdlp_download.py`（新增） | argv 构造、四态校验、sidecar 字段、失败提示、超时清 `.part` |
+
+### 验证命令
+
+```bash
+uv run pytest -q                     # 期望 103 passed
+uv run dub doctor                    # 无 FAIL；`yt_dlp` 显示真实版本号；「下载凭证」WARN 或 PASS
+uv run dub list                      # 迁移后历史 episode 数据完好（cookies_mode 列存在、值为 NULL）
+uv run dub add "<url>" --section 14-74 && uv run dub run --id <id>
+ls workspace/<id>/work/download_meta.json
+```
+
+### 实测结果（2026-12-03，M3 Pro 18GB）
+
+| 项目 | 结果 |
+| :--- | :--- |
+| `uv run pytest -q` | **103 passed**（新增 17 个下载用例 + doctor/来源用例更新） |
+| `dub doctor` | `yt_dlp` PASS `2026.11.23`；「下载凭证」WARN（未配置 cookie，属预期） |
+| 历史 DB | `episodes.cookies_mode` 幂等加列成功，既有行 `NULL`，数据无损 |

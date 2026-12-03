@@ -78,11 +78,26 @@ def add(
     match: str | None = typer.Option(None, "--match", help="RSS 模式按标题关键词过滤"),
     force: bool = typer.Option(False, "--force", help="source_uri 已存在时重新入队"),
     section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
+    cookies_from_browser: str | None = typer.Option(
+        None, "--cookies-from-browser", help="反爬：读浏览器 cookie，如 chrome / 'chrome:Profile 1'"
+    ),
+    cookies: str | None = typer.Option(None, "--cookies", help="反爬：Netscape cookies.txt 路径"),
     as_json: bool = typer.Option(False, "--json", help="输出可解析的 JSON（含 episode_id，便于脚本接力）"),
 ):
     """发现单集并写入 SQLite 队列。"""
     setup_logging()
     cfg = load_settings()
+    if cookies_from_browser and cookies:
+        console.print("[red]--cookies-from-browser 与 --cookies 不能同时使用[/red]")
+        raise typer.Exit(code=2)
+    if cookies and not Path(cookies).expanduser().exists():
+        console.print(f"[red]cookie 文件不存在：{cookies}[/red]")
+        raise typer.Exit(code=2)
+    cookies_mode: str | None = None
+    if cookies_from_browser:
+        cookies_mode = f"browser:{cookies_from_browser}"
+    elif cookies:
+        cookies_mode = f"file:{Path(cookies).expanduser()}"
     if section:
         cfg.ingest.section = section
     db = Database(cfg.db_path)
@@ -132,7 +147,7 @@ def add(
         from .utils.io import atomic_write_json
 
         atomic_write_json(episode_dir / "meta.json", meta)
-        if db.insert_episode(meta, workspace_path):
+        if db.insert_episode(meta, workspace_path, cookies_mode=cookies_mode):
             added += 1
             row = db.get_episode(meta.episode_id) or {}
             results.append(

@@ -9,7 +9,7 @@ from pathlib import Path
 from ..models import SourceCandidate
 from ..sources.local_source import LocalSource
 from ..sources.podcast_rss_source import PodcastRssSource
-from ..sources.ytdlp_source import YtdlpSource
+from ..sources.ytdlp_source import YtdlpSource, apply_cookies_mode, cookies_mode_label
 from ..utils.media import extract_wav_16k_mono, extract_wav_44k_stereo
 from .base import Stage, StageContext
 
@@ -47,6 +47,9 @@ class IngestStage(Stage):
         uri, section = split_section_suffix(ctx.meta.source_uri)
         if section:
             ctx.cfg.ingest.section = section
+        # episode 级反爬凭证优先于全局配置（v0.2.2）
+        row = ctx.db.get_episode(ctx.meta.episode_id) or {}
+        apply_cookies_mode(ctx.cfg, row.get("cookies_mode"))
         adapter = pick_adapter(ctx.cfg, uri)
         candidates = adapter.discover(uri, latest=1)
         if not candidates:
@@ -70,4 +73,20 @@ class IngestStage(Stage):
         extract_wav_44k_stereo(meta.raw_media_path, ctx.work / "audio_44k_stereo.wav", ctx.cfg.tools.ffmpeg_path)
         ctx.save_meta()
         log.info("Stage1 完成：has_video=%s 时长=%.1fs", meta.has_video, meta.duration_sec)
-        return {"elapsed_sec": round(time.time() - started, 2), "device": None}
+        meta_path = ctx.work / "download_meta.json"
+        download_meta = {}
+        if meta_path.exists():
+            try:
+                import json
+
+                download_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                download_meta = {}
+        return {
+            "elapsed_sec": round(time.time() - started, 2),
+            "device": None,
+            "size_bytes": download_meta.get("size_bytes"),
+            "download_elapsed_sec": download_meta.get("elapsed_sec"),
+            "ytdlp_version": download_meta.get("ytdlp_version"),
+            "cookies_mode": download_meta.get("cookies_mode") or cookies_mode_label(ctx.cfg),
+        }

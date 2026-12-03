@@ -79,9 +79,30 @@ def test_ytdlp_module_available():
     assert check_ytdlp().status == PASS
 
 
+def test_download_auth_three_states(cfg, tmp_path):
+    from podcast_dub.doctor import check_download_auth
+
+    cfg.ingest.cookies_from_browser = None
+    cfg.ingest.cookies_file = None
+    assert check_download_auth(cfg).status == WARN
+
+    cfg.ingest.cookies_from_browser = "chrome"
+    assert check_download_auth(cfg).status == PASS
+    assert "browser:chrome" in check_download_auth(cfg).detail
+
+    cfg.ingest.cookies_from_browser = None
+    cfg.ingest.cookies_file = str(tmp_path / "missing.txt")
+    assert check_download_auth(cfg).status == FAIL
+
+    real = tmp_path / "cookies.txt"
+    real.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    cfg.ingest.cookies_file = str(real)
+    assert check_download_auth(cfg).status == PASS
+
+
 def test_run_checks_shape(cfg):
     results = run_checks(cfg)
-    assert len(results) == 9
+    assert len(results) == 10
     assert all(r.status in {PASS, WARN, FAIL, SKIP} for r in results)
 
 

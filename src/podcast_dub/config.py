@@ -26,8 +26,18 @@ class ToolsCfg(Strict):
 class IngestCfg(Strict):
     ytdlp_format: str
     http_timeout_sec: int = 60
-    user_agent: str = "PodcastDub/0.2"
+    # null = 不传 --user-agent，由 yt-dlp 按平台选择（覆盖 UA 反而容易被判异常）
+    user_agent: str | None = None
     section: str | None = None
+    # 反爬凭证：默认全关，只有显式配置/CLI 旗标才读取
+    cookies_from_browser: str | None = None
+    cookies_file: str | None = None
+    download_timeout_sec: int = 1800
+    download_retries: int = 3
+    socket_timeout_sec: int = 30
+    use_system_proxy: bool = True
+    min_media_bytes: int = 1048576
+    section_duration_ratio_min: float = 0.9
 
 
 class AsrCfg(Strict):

@@ -1,4 +1,4 @@
-# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.0
+# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.1
 
 > **给实现模型（Coding Agent）的阅读指令**：
 > 本文档是单一事实来源（Single Source of Truth）。请严格遵守本文档定义的文件路径、Pydantic 数据结构、SQLite 表结构、接口签名、Prompt 模板与库调用方式。**禁止擅自引入未声明的外部服务、禁止修改数据契约字段名、禁止实现“非目标范围”内的功能。**
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.3.1 | 2026-12-03 | **下载加固**（汲取 `video-download` skill 实战经验）：`YtdlpSource` 下载改走子进程 `sys.executable -m yt_dlp`（可设 `download_timeout_sec` 真超时、可 kill、可清 `.part`、argv 纯函数可单测）；新增反爬凭证 `cookies_from_browser` / `cookies_file`（**默认全关**，`dub add --cookies-from-browser/--cookies` 落库到新列 `episodes.cookies_mode`，Stage 1 优先读 episode 级）；**停止覆盖 UA**（`user_agent: null`，交给 yt-dlp 按平台选择）；下载后硬校验 `validate_download()`（`duration>0`、必须有音轨、整集体积 ≥ `min_media_bytes`、片段时长覆盖率 ≥ `section_duration_ratio_min`）；新增 `work/download_meta.json` 溯源 sidecar；doctor 的 `yt_dlp` 检查改为真实 `--version`，新增「下载凭证」行；失败信息内联三条可操作提示（cookie / 代理 / 升级 yt-dlp）。 |
 | 0.3.0 | 2026-12-02 | **紧凑中文时间轴**：Stage 6 改为「中文独立时间轴」——每句起点 = 上一句结束 + 原英文真实停顿（夹在 `min_turn_gap_sec` 0.20s 与 `max_turn_gap_sec` 1.50s 之间），不再把中文锚定英文起点、不再为凑时间窗补静音/变速（实测同一集静音占比 38% → 7.7%）；**停止产出 MP4**（紧凑轴与原视频必然错位），删除视频渲染/封面画布/`time_stretch` 与 `--no-video`；Stage 5 **删除压缩重译机制**（`compress_turn.md`、`needs_compress`、`compressed_by_llm`）；新增 `work/timeline.json` 与 `utils/timeline.py`，transcript/shownotes/ID3 章节统一改用新时间轴，并删除 LLM 自造的时间戳；`render_video` DB 列降级为遗留列（恒 0），metrics `drift_sec` → `length_ratio`。 |
 | 0.2.1 | 2026-12-01 | **实现校准**（在真实 Apple Silicon 环境跑通后回写）：`mlx_whisper` 无 `vad_filter` 参数改为原生 `no_speech_threshold`/`logprob_threshold`；新增 `diarization.engine`（`auto\|pyannote\|embedding`）与**声纹嵌入路径**（2s 短窗 + 全局 KMeans），解决无 `HF_TOKEN` 时 gated pyannote 管线不可用；`ffmpeg` 自动探测（需 `ass` 滤镜 + `h264_videotoolbox`，精简构建自动改用 `imageio-ffmpeg` 静态版）；`torchaudio<2.9` 钉版；`--section` 片段下载、`dub retry --until`、下游产物清理；音频短于时间窗时保持原速、全局 drift 只做加速校正。 |
 | 0.2.0 | 2026-12-01 | 纠错加固：校正 `mlx-audio` 版本与 Qwen3-TTS 调用方式（F1/F2）、补齐 TTS 性能观测（F3）、重写 Stage 6 视频封装与音画对齐（F4/F5）、拆出 `diarization` 配置块并定义设备回退（F6）、修正 Demucs 子进程入口（F7）、新增字数额度闭环校验（F8）、TTS 清单改 JSONL 双写（F9）、定义 `--no-video` 语义（F10）、定义无分离场景的音频来源（F11）、统一 `episode_id`/`rss_guid`/workspace 路径规范（F12）、Pass 1 补章节输入（F13）、`release_memory()` 版本探测（F14）；新增 `probe-tts`/`status` 子命令、分块 diarization、心跳与期望耗时表、第 11 节冻结常量表。 |
@@ -179,8 +180,17 @@ ingest:
   # v0.3.0 只产出音频：恒取音轨，视频源也只下音频（不下载视频流）
   ytdlp_format: "bestaudio[ext=m4a]/bestaudio/best"
   http_timeout_sec: 60
-  user_agent: "PodcastDub/0.2 (+https://github.com/local/podcast-dub)"
-  section: null                      # 只下载片段，如 "14-74"（yt-dlp download_ranges）
+  user_agent: null                   # v0.3.1：null = 不传 --user-agent（由 yt-dlp 按平台选择）
+  section: null                      # 只下载片段，如 "14-74"（yt-dlp --download-sections）
+  # v0.3.1 反爬凭证：默认全关，只有显式配置/CLI 旗标才读取浏览器数据
+  cookies_from_browser: null         # "chrome" / "chrome:Profile 1" / "safari"
+  cookies_file: null                 # Netscape cookies.txt 路径
+  download_timeout_sec: 1800         # 子进程超时；超时后 kill 并清 .part
+  download_retries: 3                # yt-dlp --retries
+  socket_timeout_sec: 30             # yt-dlp --socket-timeout
+  use_system_proxy: true             # false → --proxy ""（直连）
+  min_media_bytes: 1048576           # 整集下载体积下限；片段改查时长覆盖率
+  section_duration_ratio_min: 0.9    # 片段实际时长 / 请求时长 的下限
 
 asr:
   whisper_model: "mlx-community/whisper-large-v3-turbo"
@@ -561,17 +571,31 @@ class Publisher(Protocol):
    - **只取音轨铁律（v0.3.0）**：`format` 必须来自配置，且默认只取音轨（视频源也只下音频）：
 
      ```python
-     fmt = cfg.ingest.ytdlp_format          # 默认 "bestaudio[ext=m4a]/bestaudio/best"
-     ydl_opts = {
-         "format": fmt,
-         "outtmpl": str(work_dir / "raw_media.%(ext)s"),
-         "writethumbnail": True,
-         "writeinfojson": True,
-         "noplaylist": True,
-         "quiet": True,
-         "no_warnings": True,
-     }
+     # v0.3.1：下载走子进程，argv 由纯函数 build_args() 生成
+     argv = [sys.executable, "-m", "yt_dlp", *build_args(cfg, uri, work_dir)]
+     # build_args 产物（顺序固定，可单测）：
+     #   -f <cfg.ingest.ytdlp_format>
+     #   -o <work_dir>/raw_media.%(ext)s
+     #   --no-playlist --write-thumbnail --write-info-json
+     #   --no-warnings --quiet --retries 3
+     #   --socket-timeout <cfg.ingest.socket_timeout_sec>
+     #   --ffmpeg-location <workspace/.bin>
+     #   [--user-agent <ua>]                 # 仅当 user_agent 非 null
+     #   [--proxy ""]                        # 仅当 use_system_proxy=false
+     #   [--cookies-from-browser <spec>] [--cookies <path>]
+     #   [--download-sections *<start>-<end> --force-keyframes-at-cuts]   # --section
+     #   <uri>
      ```
+
+   - **为何用子进程（v0.3.1）**：`extract_info(download=True)` 在进程内无法中断，一个卡死的下载会挂住整条流水线；子进程可 `timeout=download_timeout_sec` 后 kill、可读 `stderr`、可清 `.part`，且 argv 是纯数据、可离线单测。`discover()` 仍用 Python API（`download=False`），但显式传 `socket_timeout`。
+   - **反爬凭证（v0.3.1）**：`cookies_from_browser` / `cookies_file` 默认均为 `null`；只有 `dub add --cookies-from-browser <spec>` / `--cookies <path>` 或显式配置才读取。两个旗标互斥（同传退出码 `2`）；`--cookies` 指向的文件不存在时**在 `dub add` 阶段就失败**，不入队。凭证以 `episodes.cookies_mode`（`browser:<spec>` / `file:<path>`）持久化，Stage 1 解析优先级：**episode 级 > 全局配置 > none**。
+   - **下载后硬校验（v0.3.1）**：`validate_download()` 在任何下游处理前执行，不满足即 S1 失败：
+     - `duration_sec > 0`（CDN 返回 HTML 错误页时 `ffprobe` 解析失败或时长 0）；
+     - `has_audio == True`（`probe_media_streams` 新增字段）；
+     - 整集：`size_bytes >= cfg.ingest.min_media_bytes`；
+     - 片段：`duration_sec >= (end-start) * cfg.ingest.section_duration_ratio_min`。
+   - **失败文案**：所有下载失败异常末尾内联三条可操作提示——① 加 `--cookies-from-browser chrome`；② 试 `ingest.use_system_proxy: false`；③ `uv pip install -U yt-dlp`；并提示可先用 `video-download` skill 手动下载后 `dub add <本地文件>`。
+   - **溯源 sidecar（v0.3.1）**：下载成功后写 `work/download_meta.json`，字段 `created_at / adapter / source_uri / section / format / cookies_mode / ytdlp_version / size_bytes / duration_sec / has_audio / has_video / elapsed_sec`；Stage 1 把其中 `size_bytes`、`elapsed_sec`、`ytdlp_version`、`cookies_mode` 写进 `stage_runs.metrics_json`。
 
    - **探测视频轨**：下载完成后，扫描 `work/raw_media.*`（排除 `.info.json` 与图片后缀），使用 `ffprobe` 检查是否存在真实视频流（排除仅 1 帧的 ID3 封面流：`avg_frame_rate != "0/0"` 且 `codec_name not in {"mjpeg", "png", "webp"}`），据此准确写入 `meta.has_video`。若生成了 `.webp` 缩略图，用 `ffmpeg` 转为 `work/cover.jpg`。
    - **只取音轨（v0.3.0，取代 F10 的 `--no-video`）**：`format` 恒定 `cfg.ingest.ytdlp_format`（默认 `bestaudio[ext=m4a]/bestaudio/best`），视频源也只下载音轨；`meta.has_video` 仅记录来源信息（由 `ffprobe` 探测），不再影响下游；**MP4 不再产出**，封面图只用于 MP3 ID3 与 RSS `itunes:image`。
@@ -851,7 +875,7 @@ length_ratio   = total_duration / english_span
 | 命令 | 行为说明 |
 | :--- | :--- |
 | `dub doctor [--deep]` | 运行 Apple Silicon 环境自检（详见 10.2 节）。`--deep` 额外真实加载 pyannote 与 TTS 模型各一次（耗时长、需要 HF Token，**不进 CI**）。 |
-| `dub add <uri> [--latest N] [--match <kw>] [--force] [--section a-b] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。下载恒只取音轨（见 5.2 节）；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
+| `dub add <uri> [--latest N] [--match <kw>] [--force] [--section a-b] [--cookies-from-browser <spec>] [--cookies <path>] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。下载恒只取音轨（见 5.2 节）；`--section a-b` 只下载片段（yt-dlp `--download-sections`，单位秒，也接受 `MM:SS` 形式）。`--cookies-from-browser <spec>` / `--cookies <path>` 为**反爬凭证**（v0.3.1，互斥；默认不读浏览器数据），入队时写入 `episodes.cookies_mode` 供 Stage 1 使用。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
 | `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`has_video`（源是否视频）与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
 | `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |
@@ -1031,13 +1055,14 @@ pythonpath = ["src"]
 1. **平台与架构**：检查 `platform.system() == "Darwin"` 且 `platform.machine() == "arm64"`（非 arm64 标 `WARN`，提示 MLX 不可用）。
 2. **`ffmpeg` 与滤镜/编码**：检查 `shutil.which("ffmpeg")`；`ffmpeg -encoders` 验证包含 `h264_videotoolbox`；`ffmpeg -filters` 验证包含 `loudnorm`、`subtitles`、`ass`。缺失 `ffmpeg` 标 `FAIL`；缺硬件编码或缺 `ass` 滤镜标 `FAIL`（无 `ass` 无法烧字幕）。
 3. **`rubberband` CLI**：检查 `shutil.which("rubberband")`。缺失标 `WARN`（提示降级为 `ffmpeg atempo`，建议 `brew install rubberband`）。
-4. **`yt_dlp` Python 模块**：`importlib.import_module("yt_dlp")`。缺失标 `FAIL`（不再检查 `shutil.which("yt-dlp")`，因为流水线只用 Python API）。
-5. **核心 AI 与播客库导入**：依次 `importlib.import_module` 检查 `mlx.core`、`mlx_whisper`、`mlx_audio`、`demucs`、`pyannote.audio`、`sklearn`、`feedparser`。任意缺失标 `FAIL`。
-6. **必需环境变量**：检查 `LLM_API_KEY` 与 `HF_TOKEN` 非空（绝不打印明文值，仅显示已设置/缺失）。缺失标 `FAIL`（附带 Pyannote Hugging Face 协议同意指引）。
-7. **workspace 磁盘空间**：`shutil.disk_usage(cfg.workspace_dir)`，剩余 < `doctor.min_free_disk_gb` GB 标 `WARN`（3 小时单集峰值占用可达 10–15 GB）。
-8. **配置合法性**：`0 <= mastering.min_turn_gap_sec <= max_turn_gap_sec <= 5.0` 否则 `FAIL`；`0 <= tail_pad_sec <= 2.0` 否则 `FAIL`；`diarization.num_speakers in {2,3}` 否则 `FAIL`。
-9. **发布器凭证（条件检查）**：仅当 `settings.yaml` 中 `publisher.enabled == true` 时，检查 `S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 与 `public_base_url` 非空；否则显示 `SKIP (publisher disabled)`。
-10. **`--deep` 附加检查**（默认关闭）：真实实例化 `pyannote/speaker-diarization-3.1` 与 `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`（仅 `load()` 后立即 `unload()`），确认权重可下载、`HF_TOKEN` 有效、显存可容纳。任何异常标 `FAIL` 并打印异常的末行。
+4. **`yt_dlp` 可用性**：先 `importlib.import_module("yt_dlp")`（缺失 → `FAIL`），再真实执行 `python -m yt_dlp --version` 并在明细里打印**版本号**（v0.3.1；旧实现读 `module.version.__version__` 属性但该属性不存在，导致检查恒定通过、看不到真实版本）。
+5. **下载凭证（v0.3.1）**：`ingest.cookies_from_browser` 已配置 → `PASS`（显示 `browser:<spec>`）；`cookies_file` 已配置但文件不存在 → `FAIL`；两者为空 → `WARN`（提示「YouTube 反爬时加 `--cookies-from-browser chrome`」）。未配置**不算**失败，因为多数 URL 不需要 cookie。
+6. **核心 AI 与播客库导入**：依次 `importlib.import_module` 检查 `mlx.core`、`mlx_whisper`、`mlx_audio`、`demucs`、`pyannote.audio`、`sklearn`、`feedparser`。任意缺失标 `FAIL`。
+7. **必需环境变量**：检查 `LLM_API_KEY` 与 `HF_TOKEN` 非空（绝不打印明文值，仅显示已设置/缺失）。缺失标 `FAIL`（附带 Pyannote Hugging Face 协议同意指引）。
+8. **workspace 磁盘空间**：`shutil.disk_usage(cfg.workspace_dir)`，剩余 < `doctor.min_free_disk_gb` GB 标 `WARN`（3 小时单集峰值占用可达 10–15 GB）。
+9. **配置合法性**：`0 <= mastering.min_turn_gap_sec <= max_turn_gap_sec <= 5.0` 否则 `FAIL`；`0 <= tail_pad_sec <= 2.0` 否则 `FAIL`；`diarization.num_speakers in {2,3}` 否则 `FAIL`。
+10. **发布器凭证（条件检查）**：仅当 `settings.yaml` 中 `publisher.enabled == true` 时，检查 `S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 与 `public_base_url` 非空；否则显示 `SKIP (publisher disabled)`。
+11. **`--deep` 附加检查**（默认关闭）：真实实例化 `pyannote/speaker-diarization-3.1` 与 `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`（仅 `load()` 后立即 `unload()`），确认权重可下载、`HF_TOKEN` 有效、显存可容纳。任何异常标 `FAIL` 并打印异常的末行。
 
 ---
 
@@ -1079,3 +1104,8 @@ pythonpath = ["src"]
 | 30 | 声纹嵌入窗口 | `2.0s`（每 turn 1 个居中窗口） | `diarization.embed_window_sec` / `embed_windows_per_turn` | S2 |
 | 31 | 每类最少样本数 | `2`（不足则退化为单说话人） | 由 `diarization.num_speakers` 与样本数推导 | S2 |
 | 32 | 重试种子步长 | `+1/次` | `tts.seed` | S5 |
+| 33 | 下载超时 | `1800s` | `ingest.download_timeout_sec` | S1 |
+| 34 | 下载 socket 超时 | `30s` | `ingest.socket_timeout_sec` | S1 |
+| 35 | 整集下载体积下限 | `1048576` 字节 | `ingest.min_media_bytes` | S1 |
+| 36 | 片段时长覆盖率下限 | `0.9` | `ingest.section_duration_ratio_min` | S1 |
+| 37 | 下载重试次数 | `3` | `ingest.download_retries` | S1 |

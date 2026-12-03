@@ -7,7 +7,7 @@ import yaml
 
 from podcast_dub.config import Settings
 from podcast_dub.sources.podcast_rss_source import PodcastRssSource
-from podcast_dub.sources.ytdlp_source import YtdlpSource, parse_section
+from podcast_dub.sources.ytdlp_source import YtdlpSource, build_args, parse_section
 
 RSS = """<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
@@ -71,20 +71,21 @@ def test_ytdlp_format_switch(cfg, tmp_path):
     source = YtdlpSource(cfg)
     assert source.can_handle("https://x.com/a/status/1") is True
     assert source.can_handle("/local/file.mp4") is False
-    opts = source.build_opts(tmp_path)
+    args = build_args(cfg, "https://x.com/a/status/1", tmp_path)
     # v0.3.0：恒取音轨，不再下载视频流
-    assert opts["format"] == cfg.ingest.ytdlp_format
-    assert "bestaudio" in opts["format"]
-    assert "download_ranges" not in opts
+    assert "-f" in args
+    assert args[args.index("-f") + 1] == cfg.ingest.ytdlp_format
+    assert "bestaudio" in cfg.ingest.ytdlp_format
+    assert "--download-sections" not in args
 
 
 def test_ytdlp_section(cfg, tmp_path):
     cfg.ingest.section = "14-74"
-    source = YtdlpSource(cfg)
-    opts = source.build_opts(tmp_path)
-    assert callable(opts["download_ranges"])
-    assert opts["download_ranges"](None, None) == [{"start_time": 14.0, "end_time": 74.0}]
+    args = build_args(cfg, "https://x.com/a/status/1", tmp_path)
+    assert args[args.index("--download-sections") + 1] == "*14.0-74.0"
+    assert "--force-keyframes-at-cuts" in args
     assert parse_section(None) is None
+    assert parse_section("00:00:14-00:01:14") == (14.0, 74.0)
     with pytest.raises(ValueError):
         parse_section("20-10")
 
@@ -107,6 +108,7 @@ def test_probe_media_streams_detects_id3_cover(monkeypatch, tmp_path):
     monkeypatch.setattr(media, "probe", lambda _p: fake)
     info = media.probe_media_streams(tmp_path / "a.mp3")
     assert info["has_video"] is False
+    assert info["has_audio"] is True
 
     fake_video = {
         "format": {"duration": "5.0"},
