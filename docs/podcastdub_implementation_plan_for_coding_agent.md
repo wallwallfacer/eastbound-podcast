@@ -343,7 +343,7 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 
 ### 通过标准
 1. 模型 ID 集合在两份文档中一致：`mlx-community/whisper-large-v3-turbo`、`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`、`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16`；`pyannote/speaker-diarization-3.1`、`pyannote/wespeaker-voxceleb-resnet34-LM` 不得出现拼写漂移。
-2. `dub <subcommand>` 集合只含：`doctor`、`add`、`list`、`run`、`status`、`probe-tts`、`retry`、`publish`、`clean-work`。
+2. `dub <subcommand>` 集合只含：`doctor`、`add`、`list`、`run`、`status`、`probe-tts`、`retry`、`publish`、`rm`、`clean-work`。
 3. 五个关键列名 `render_video` / `publish_status` / `diarize_device` / `has_video` / `rss_item_guid` 在两份文档中语义一致（不出现 `hasVideo`、`publishStatus` 等变体）。
 4. `prompts/` 只出现三个模板文件：`pass1_profile.md`、`pass2_translate.md`、`compress_turn.md`。
 5. 依赖下限两处一致：`mlx-audio>=0.3.0`、`pyannote.audio>=3.3.0`、`demucs>=4.0.1`、`feedparser>=6.0.11`。
@@ -381,7 +381,7 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 | :--- | :--- | :--- |
 | 单测 + 集成（全离线） | `uv run pytest -q` | **72 passed** |
 | 环境自检 | `uv run dub doctor` | 平台/ffmpeg/yt_dlp/核心库/配置/磁盘 PASS；`rubberband` WARN（降级 atemper）；`HF_TOKEN` WARN（走声纹嵌入路径）；发布器 SKIP |
-| CLI | `uv run dub --help` | 9 个子命令（doctor/add/list/run/status/probe-tts/retry/publish/clean-work） |
+| CLI | `uv run dub --help` | 10 个子命令（doctor/add/list/run/status/probe-tts/retry/publish/rm/clean-work） |
 
 ### 真机端到端（真实素材 + 真实 LLM + 真实 TTS）
 

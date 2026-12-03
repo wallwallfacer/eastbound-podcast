@@ -57,12 +57,13 @@ dist/
 | :--- | :--- |
 | `dub doctor [--deep]` | 环境自检（ffmpeg 滤镜/编码、库导入、环境变量、磁盘、配置合法性） |
 | `dub add <uri> [--latest N] [--match kw] [--no-video] [--force] [--section a-b]` | 发现并入库；`source_uri` 重复时打印既有 id 并跳过 |
-| `dub list [--json]` | 任务表 |
+| `dub list [--status pending\|running\|completed\|failed] [--json]` | 任务表（窄终端自动切紧凑视图，id 始终完整） |
 | `dub run [--id] [--until sN] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 执行流水线（30s 心跳写 `work/progress.json`） |
 | `dub status <id>` | 心跳 + 各阶段 metrics |
 | `dub probe-tts --id <id>` | 每位说话人 3 句试听样音（全量 TTS 前的保险） |
 | `dub retry <id> --from sN [--until sM]` | 清理下游产物并从 sN 重跑 |
 | `dub publish <id>` | 单独重跑 Stage 7 |
+| `dub rm <id> [--yes] [--keep-files] [--force]` | 删除任务（DB 记录 + workspace 目录），报告释放空间 |
 | `dub clean-work <id>` | 清理已完成任务的大体积中间 WAV |
 
 ## 七阶段

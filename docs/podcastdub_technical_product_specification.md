@@ -878,12 +878,13 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 | :--- | :--- |
 | `dub doctor [--deep]` | 运行 Apple Silicon 环境自检（详见 10.2 节）。`--deep` 额外真实加载 pyannote 与 TTS 模型各一次（耗时长、需要 HF Token，**不进 CI**）。 |
 | `dub add <uri> [--latest N] [--match <kw>] [--no-video] [--force]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。`--no-video` 语义见 5.2 节 F10；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。 |
-| `dub list` | 使用 `rich` 表格展示所有任务的 ID、来源类型、标题、状态、当前阶段、时长、`render_video` 与 `publish_status`。 |
+| `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`render_video` 与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
 | `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |
 | `dub probe-tts --id <episode_id> [--turns-per-speaker 3]` | 对每位说话人渲染试听样音到 `work/probe/`（见 5.6 节 Stage 5），不写清单、不做质检门禁。 |
 | `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。 |
 | `dub publish <episode_id>` | 单独重新触发 Stage 7（修改 `shownotes.md` 后重推 RSS）。 |
+| `dub rm <episode_id> [--yes] [--keep-files] [--force]` | 删除任务：先删 `stage_runs` 与 `episodes` 行，再删 workspace 目录并报告释放空间。`status=running` 时默认拒绝（需 `--force`）；`workspace_path` 解析后若越出 `workspace_dir` 一律拒绝（退出码 `2`）；`--keep-files` 只删记录；无 `--yes` 时交互确认。 |
 | `dub clean-work <episode_id>` | 安全清理 `work/` 下的大体积中间 WAV（仅允许对 `completed` 任务执行；保留 `meta.json`、`tts_manifest.jsonl`、`progress.json`）。 |
 
 ---

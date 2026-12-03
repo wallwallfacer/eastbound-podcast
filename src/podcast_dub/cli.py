@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from pathlib import Path
 
 import typer
@@ -129,26 +130,48 @@ def add(
     db.close()
 
 
+EPISODE_STATUSES = ("pending", "running", "completed", "failed")
+
+
 @app.command("list")
-def list_cmd(as_json: bool = typer.Option(False, "--json", help="输出 JSON")):
-    """列出所有任务。"""
+def list_cmd(
+    as_json: bool = typer.Option(False, "--json", help="输出 JSON"),
+    status: str | None = typer.Option(None, "--status", help="只看某个状态：pending/running/completed/failed"),
+):
+    """列出所有任务（可用 --status 过滤）。"""
     setup_logging(False)
+    if status is not None and status not in EPISODE_STATUSES:
+        console.print(f"[red]未知状态 {status}，可选：{', '.join(EPISODE_STATUSES)}[/red]")
+        raise typer.Exit(code=2)
     cfg = load_settings()
     db = Database(cfg.db_path)
-    rows = db.list_episodes()
+    rows = db.list_episodes(status=status)
     if as_json:
         # 必须是可解析的纯 JSON：rich 会按终端宽度折行，不能用 console.print
         print(json.dumps(rows, ensure_ascii=False, default=str))
         db.close()
         return
-    table = Table(title="PodcastDub tasks")
-    for column in ("episode_id", "source", "title", "status", "stage", "时长", "video", "publish"):
-        table.add_column(column)
+    # 窄终端（含管道）下表格会把 episode_id 截断，而 id 是要复制去 status/retry/rm 的
+    if console.width < 128:
+        for row in rows:
+            duration = f"{row['duration_sec'] or 0:.0f}s" if row["duration_sec"] else "-"
+            console.print(
+                f"{row['episode_id']}  {row['status']:<9} {row['current_stage'] or '-':<3} {duration:>6}"
+            )
+        console.print("[dim]窄终端精简视图；标题/来源等请用 `dub list --json`[/dim]")
+        db.close()
+        return
+
+    title_text = f"PodcastDub tasks ({status})" if status else "PodcastDub tasks"
+    table = Table(title=title_text)
+    table.add_column("episode_id", no_wrap=True)
+    table.add_column("title", max_width=32, overflow="ellipsis", no_wrap=True)
+    for column in ("status", "stage", "时长", "video", "publish"):
+        table.add_column(column, no_wrap=True)
     for row in rows:
         table.add_row(
             row["episode_id"],
-            row["source_type"],
-            (row["title_en"] or "")[:40],
+            row["title_en"] or "",
             row["status"],
             row["current_stage"] or "-",
             f"{row['duration_sec'] or 0:.0f}s" if row["duration_sec"] else "-",
@@ -311,6 +334,53 @@ def publish(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
         db.mark_completed(episode_id)
     console.print("[green]发布完成[/green]")
     db.close()
+
+
+@app.command()
+def rm(
+    episode_id: str = typer.Argument(..., metavar="EPISODE_ID"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="跳过确认"),
+    keep_files: bool = typer.Option(False, "--keep-files", help="只删数据库记录，保留 workspace 目录"),
+    force: bool = typer.Option(False, "--force", help="任务处于 running 时也允许删除"),
+):
+    """删除任务（数据库记录 + workspace 目录）。"""
+    setup_logging(False)
+    cfg = load_settings()
+    db = Database(cfg.db_path)
+    row = db.get_episode(episode_id)
+    if row is None:
+        console.print(f"[red]未知任务 {episode_id}[/red]")
+        raise typer.Exit(code=1)
+    if row["status"] == "running" and not force:
+        console.print(
+            "[red]任务处于 running 状态，请先确认没有进程在跑，再加 --force[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    workspace_root = cfg.workspace.resolve()
+    target = cfg.episode_dir(row["workspace_path"]).resolve()
+    if target != workspace_root and workspace_root not in target.parents:
+        console.print(
+            f"[red]workspace_path 越界（{row['workspace_path']}），拒绝删除 workspace 之外的内容[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    freed = 0
+    if target.is_dir():
+        freed = sum(f.stat().st_size for f in target.rglob("*") if f.is_file())
+
+    if not yes:
+        action = "删除数据库记录（保留文件）" if keep_files else "删除数据库记录与 workspace 目录"
+        typer.confirm(f"确认{action}：{episode_id}？", abort=True)
+
+    db.delete_episode(episode_id)
+    db.close()
+    if not keep_files and target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+        size = f"{freed / 1024 / 1024:.1f} MiB" if freed >= 1024 * 1024 else f"{freed / 1024:.0f} KiB"
+        console.print(f"[green]已删除[/green] {episode_id}（释放 {size}）")
+    else:
+        console.print(f"[green]已删除记录[/green] {episode_id}（文件保留在 {target}）")
 
 
 @app.command("clean-work")

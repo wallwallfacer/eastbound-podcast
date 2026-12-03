@@ -1,0 +1,177 @@
+"""CLI 层测试：`dub rm` 与 `dub list --status`（离线，仅 SQLite + 文件系统）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from podcast_dub.cli import app
+from podcast_dub.db import Database
+from podcast_dub.models import EpisodeMeta
+
+RUNNER = CliRunner()
+# rich 在 80 列下会截断 episode_id，测试里放大终端宽度
+WIDE = {"terminal_width": 200}
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture()
+def cli_settings(tmp_path, monkeypatch):
+    """把 CLI 指向临时 workspace/db，避免碰真实数据。"""
+    raw = yaml.safe_load((REPO / "config" / "settings.yaml").read_text(encoding="utf-8"))
+    raw["workspace_dir"] = str(tmp_path / "ws")
+    raw["db_path"] = str(tmp_path / "db" / "jobs.sqlite")
+    raw["glossary_path"] = str(REPO / "config" / "global_glossary.yaml")
+    raw["prompts_dir"] = str(REPO / "prompts")
+    cfg_file = tmp_path / "settings.yaml"
+    cfg_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    monkeypatch.setenv("PODCAST_DUB_SETTINGS", str(cfg_file))
+    return raw
+
+
+def _seed(raw: dict, episode_id: str, status: str = "pending", with_dir: bool = True) -> Path:
+    """插入一行 episode（可带 workspace 目录与一个 stage_runs 行）。"""
+    ws = Path(raw["workspace_dir"]) / episode_id
+    (ws / "work").mkdir(parents=True, exist_ok=True)
+    (ws / "work" / "audio_16k_mono.wav").write_bytes(b"RIFF0000")
+    (ws / "dist").mkdir(exist_ok=True)
+    (ws / "dist" / "episode_zh.mp3").write_bytes(b"ID3")
+
+    db = Database(raw["db_path"])
+    db.insert_episode(
+        EpisodeMeta(
+            episode_id=episode_id,
+            source_uri=f"https://example.com/{episode_id}",
+            source_type="local",
+            title_en=episode_id,
+            duration_sec=10.0,
+        ),
+        workspace_path=episode_id,
+    )
+    db.update_episode(episode_id, status=status)
+    run_id = db.start_stage(episode_id, "s1_ingest")
+    db.finish_stage(run_id, "completed", metrics={"elapsed_sec": 1.0})
+    db.update_episode(episode_id, status=status)
+    db.close()
+    return ws
+
+
+# --- dub list --status ---------------------------------------------------
+
+
+def test_list_status_filters_rows(cli_settings):
+    _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+    _seed(cli_settings, "20260101_wait_bbbbbb", status="pending")
+
+    out = RUNNER.invoke(app, ["list", "--status", "pending"], **WIDE)
+    assert out.exit_code == 0, out.output
+    assert "20260101_wait_bbbbbb" in out.output
+    assert "20260101_done_aaaaaa" not in out.output
+
+
+def test_list_status_rejects_unknown_value(cli_settings):
+    out = RUNNER.invoke(app, ["list", "--status", "bogus"], **WIDE)
+    assert out.exit_code == 2
+    assert "bogus" in out.output
+
+
+def test_list_without_status_shows_everything(cli_settings):
+    _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+    _seed(cli_settings, "20260101_wait_bbbbbb", status="pending")
+    out = RUNNER.invoke(app, ["list"], **WIDE)
+    assert out.exit_code == 0
+    assert "20260101_done_aaaaaa" in out.output
+    assert "20260101_wait_bbbbbb" in out.output
+
+
+def test_list_json_honours_status_filter(cli_settings):
+    import json
+
+    _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+    _seed(cli_settings, "20260101_fail_cccccc", status="failed")
+    out = RUNNER.invoke(app, ["list", "--status", "failed", "--json"], **WIDE)
+    assert out.exit_code == 0
+    rows = json.loads(out.output)
+    assert [r["episode_id"] for r in rows] == ["20260101_fail_cccccc"]
+
+
+# --- dub rm --------------------------------------------------------------
+
+
+def test_rm_deletes_row_and_workspace(cli_settings):
+    ws = _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+
+    out = RUNNER.invoke(app, ["rm", "20260101_done_aaaaaa", "--yes"])
+    assert out.exit_code == 0, out.output
+    assert not ws.exists()
+    db = Database(cli_settings["db_path"])
+    assert db.get_episode("20260101_done_aaaaaa") is None
+    assert db.stage_runs("20260101_done_aaaaaa") == []
+    db.close()
+
+
+def test_rm_keep_files_keeps_workspace(cli_settings):
+    ws = _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+    out = RUNNER.invoke(app, ["rm", "20260101_done_aaaaaa", "--yes", "--keep-files"])
+    assert out.exit_code == 0, out.output
+    assert ws.exists()
+    db = Database(cli_settings["db_path"])
+    assert db.get_episode("20260101_done_aaaaaa") is None
+    db.close()
+
+
+def test_rm_unknown_episode_exits_1(cli_settings):
+    out = RUNNER.invoke(app, ["rm", "nope", "--yes"])
+    assert out.exit_code == 1
+    assert "未知任务" in out.output
+
+
+def test_rm_running_requires_force(cli_settings):
+    _seed(cli_settings, "20260101_run_dddddd", status="running")
+    blocked = RUNNER.invoke(app, ["rm", "20260101_run_dddddd", "--yes"])
+    assert blocked.exit_code == 2
+    assert "--force" in blocked.output
+
+    db = Database(cli_settings["db_path"])
+    assert db.get_episode("20260101_run_dddddd") is not None
+    db.close()
+
+    ok = RUNNER.invoke(app, ["rm", "20260101_run_dddddd", "--yes", "--force"])
+    assert ok.exit_code == 0, ok.output
+
+
+def test_rm_prompts_without_yes_and_aborts_on_no(cli_settings):
+    ws = _seed(cli_settings, "20260101_done_aaaaaa", status="completed")
+    out = RUNNER.invoke(app, ["rm", "20260101_done_aaaaaa"], input="n\n")
+    assert out.exit_code == 1
+    assert ws.exists()
+    db = Database(cli_settings["db_path"])
+    assert db.get_episode("20260101_done_aaaaaa") is not None
+    db.close()
+
+
+def test_rm_refuses_path_outside_workspace(cli_settings, tmp_path):
+    """workspace_path 被篡改成 `../..` 时不得删除 workspace 之外的东西。"""
+    outside = tmp_path / "precious"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("x", encoding="utf-8")
+
+    db = Database(cli_settings["db_path"])
+    db.insert_episode(
+        EpisodeMeta(
+            episode_id="20260101_evil_eeeeee",
+            source_uri="https://example.com/evil",
+            source_type="local",
+            title_en="evil",
+        ),
+        workspace_path="../precious",
+    )
+    db.close()
+
+    out = RUNNER.invoke(app, ["rm", "20260101_evil_eeeeee", "--yes"])
+    assert out.exit_code == 2
+    assert "workspace" in out.output
+    assert (outside / "keep.txt").exists()
