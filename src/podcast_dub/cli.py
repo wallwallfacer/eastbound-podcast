@@ -80,6 +80,7 @@ def add(
     no_video: bool = typer.Option(False, "--no-video", help="只下音频并跳过 MP4 渲染"),
     force: bool = typer.Option(False, "--force", help="source_uri 已存在时重新入队"),
     section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
+    as_json: bool = typer.Option(False, "--json", help="输出可解析的 JSON（含 episode_id，便于脚本接力）"),
 ):
     """发现单集并写入 SQLite 队列。"""
     setup_logging()
@@ -100,6 +101,7 @@ def add(
         console.print("[red]没有发现任何候选单集[/red]")
         raise typer.Exit(code=1)
 
+    results: list[dict] = []
     added = 0
     for candidate in candidates:
         # 同一 URL 的不同片段视为不同单集（去重键带 #section=）
@@ -107,7 +109,21 @@ def add(
         existing = db.find_by_source_uri(candidate.source_uri)
         if existing:
             if not force:
-                console.print(f"[yellow]已存在，跳过：{existing['episode_id']}[/yellow]")
+                results.append(
+                    {
+                        "episode_id": existing["episode_id"],
+                        "added": False,
+                        "reason": "duplicate",
+                        "source_uri": candidate.source_uri,
+                        "title_en": existing["title_en"],
+                        "status": existing["status"],
+                    }
+                )
+                if not as_json:
+                    console.print(
+                        f"[yellow]已存在，跳过：{existing['episode_id']}[/yellow] "
+                        f"（查看进度：dub status {existing['episode_id']}）"
+                    )
                 continue
             db.delete_episode(existing["episode_id"])
         meta = candidate_to_meta(candidate, cfg)
@@ -123,11 +139,36 @@ def add(
         atomic_write_json(episode_dir / "meta.json", meta)
         if db.insert_episode(meta, workspace_path):
             added += 1
-            console.print(f"[green]已入队[/green] {meta.episode_id}  {meta.title_en[:70]}")
-        else:
+            row = db.get_episode(meta.episode_id) or {}
+            results.append(
+                {
+                    "episode_id": meta.episode_id,
+                    "added": True,
+                    "reason": None,
+                    "source_uri": candidate.source_uri,
+                    "title_en": meta.title_en,
+                    "status": row.get("status", "pending"),
+                    "workspace_path": workspace_path,
+                }
+            )
+            if not as_json:
+                console.print(f"[green]已入队[/green] {meta.episode_id}  {meta.title_en[:70]}")
+        elif not as_json:
             console.print("[yellow]source_uri 冲突，跳过[/yellow]")
-    console.print(f"共入队 {added} 条")
     db.close()
+
+    if as_json:
+        # 纯 JSON：rich 会按终端宽度折行，脚本解析会挂
+        print(json.dumps(results, ensure_ascii=False, default=str))
+        return
+
+    console.print(f"共入队 {added} 条")
+    for row in results:
+        if row.get("added"):
+            console.print(
+                f"[dim]下一步：dub status {row['episode_id']}  或  dub run --id {row['episode_id']}[/dim]"
+            )
+            break
 
 
 EPISODE_STATUSES = ("pending", "running", "completed", "failed")

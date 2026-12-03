@@ -877,7 +877,7 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 | 命令 | 行为说明 |
 | :--- | :--- |
 | `dub doctor [--deep]` | 运行 Apple Silicon 环境自检（详见 10.2 节）。`--deep` 额外真实加载 pyannote 与 TTS 模型各一次（耗时长、需要 HF Token，**不进 CI**）。 |
-| `dub add <uri> [--latest N] [--match <kw>] [--no-video] [--force]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。`--no-video` 语义见 5.2 节 F10；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。 |
+| `dub add <uri> [--latest N] [--match <kw>] [--no-video] [--force] [--section a-b] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。`--no-video` 语义见 5.2 节 F10；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
 | `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`render_video` 与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
 | `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |

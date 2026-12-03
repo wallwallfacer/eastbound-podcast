@@ -56,7 +56,7 @@ dist/
 | 命令 | 说明 |
 | :--- | :--- |
 | `dub doctor [--deep]` | 环境自检（ffmpeg 滤镜/编码、库导入、环境变量、磁盘、配置合法性） |
-| `dub add <uri> [--latest N] [--match kw] [--no-video] [--force] [--section a-b]` | 发现并入库；`source_uri` 重复时打印既有 id 并跳过 |
+| `dub add <uri> [--latest N] [--match kw] [--no-video] [--force] [--section a-b] [--json]` | 发现并入库，**返回 `episode_id`**（`--json` 便于脚本接力；重复时返回既有 id） |
 | `dub list [--status pending\|running\|completed\|failed] [--json]` | 任务表（窄终端自动切紧凑视图，id 始终完整） |
 | `dub run [--id] [--until sN] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 执行流水线（30s 心跳写 `work/progress.json`） |
 | `dub status <id>` | 心跳 + 各阶段 metrics |

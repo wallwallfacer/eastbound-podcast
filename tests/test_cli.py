@@ -175,3 +175,44 @@ def test_rm_refuses_path_outside_workspace(cli_settings, tmp_path):
     assert out.exit_code == 2
     assert "workspace" in out.output
     assert (outside / "keep.txt").exists()
+
+
+# --- dub add --json ------------------------------------------------------
+
+
+def _wav(tmp_path, name="sample.wav"):
+    import numpy as np
+
+    from podcast_dub.utils.media import write_wav
+
+    audio = (0.05 * np.sin(np.arange(16000) * 0.05)).astype("float32")
+    return write_wav(tmp_path / name, audio, 16000)
+
+
+def test_add_returns_episode_id_as_json(cli_settings, tmp_path):
+    import json
+
+    wav = _wav(tmp_path)
+    out = RUNNER.invoke(app, ["add", str(wav), "--json"], **WIDE)
+    assert out.exit_code == 0, out.output
+    rows = json.loads(out.output)
+    assert len(rows) == 1
+    episode_id = rows[0]["episode_id"]
+    assert rows[0]["added"] is True
+    assert rows[0]["status"] == "pending"
+
+    # 拿到的 id 立刻能查进度：list 与 status 都认得它
+    listed = json.loads(RUNNER.invoke(app, ["list", "--status", "pending", "--json"], **WIDE).output)
+    assert [r["episode_id"] for r in listed] == [episode_id]
+    assert RUNNER.invoke(app, ["status", episode_id], **WIDE).exit_code == 0
+
+
+def test_add_json_reports_existing_id_on_duplicate(cli_settings, tmp_path):
+    import json
+
+    wav = _wav(tmp_path)
+    first = json.loads(RUNNER.invoke(app, ["add", str(wav), "--json"], **WIDE).output)
+    second = json.loads(RUNNER.invoke(app, ["add", str(wav), "--json"], **WIDE).output)
+    assert second[0]["episode_id"] == first[0]["episode_id"]
+    assert second[0]["added"] is False
+    assert second[0]["reason"] == "duplicate"
