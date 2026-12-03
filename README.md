@@ -7,6 +7,26 @@
 - 规格（单一事实来源）：[`docs/podcastdub_technical_product_specification.md`](docs/podcastdub_technical_product_specification.md)
 - 实施计划：[`docs/podcastdub_implementation_plan_for_coding_agent.md`](docs/podcastdub_implementation_plan_for_coding_agent.md)
 
+## 安装
+
+```bash
+uv sync                                   # 建 .venv 并装依赖
+uv run dub doctor                         # 自检（无 FAIL 即可）
+```
+
+想让 `dub` 全局可用（任意目录直接敲）：
+
+```bash
+ln -sf "$PWD/.venv/bin/dub" ~/.local/bin/dub
+```
+
+该链接始终跟随本仓库的 venv；配置定位顺序为 **当前目录 → 源码树 `config/settings.yaml`**，
+也可用 `PODCAST_DUB_SETTINGS=/abs/path/settings.yaml` 强制指定。
+配置里的相对路径（`workspace_dir` / `db_path` / `glossary_path` / `prompts_dir`）一律**锚定项目根**，
+因此在哪个目录执行 `dub` 都读写同一份 workspace 与数据库。
+
+> 不用 `uv tool install`：它会给 torch/demucs/mlx-audio 另建一套隔离环境，等于重装几 GB 依赖。
+
 ## 快速开始
 
 ```bash

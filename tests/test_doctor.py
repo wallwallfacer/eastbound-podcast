@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
+import yaml
 
 from podcast_dub.config import Settings, load_settings
 from podcast_dub.doctor import (
@@ -116,3 +118,40 @@ def test_load_settings_env_override(tmp_path, monkeypatch):
     assert cfg.llm.base_url == "http://localhost:1/v1"
     assert cfg.llm.api_key == "secret"
     assert json.loads(cfg.model_dump_json(exclude={"llm": {"api_key"}}))["llm"].get("api_key") is None
+
+
+def test_load_settings_anchors_relative_paths_to_project_root(tmp_path, monkeypatch):
+    """相对路径锚定项目根：换个 cwd 跑 `dub` 不会另起一套 workspace/db。"""
+    import os
+
+    root = tmp_path / "proj"
+    (root / "config").mkdir(parents=True)
+    raw = yaml.safe_load(Path("config/settings.yaml").read_text(encoding="utf-8"))
+    raw["workspace_dir"] = "./workspace"
+    raw["db_path"] = "./db/jobs.sqlite"
+    raw["glossary_path"] = "./config/global_glossary.yaml"
+    raw["prompts_dir"] = "./prompts"
+    cfg_file = root / "config" / "settings.yaml"
+    cfg_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("PODCAST_DUB_SETTINGS", str(cfg_file))
+    cfg = load_settings()
+
+    assert Path(cfg.db_path) == root / "db" / "jobs.sqlite"
+    assert cfg.workspace == (root / "workspace").resolve()
+    assert cfg.prompts == (root / "prompts").resolve()
+    assert Path(cfg.glossary_path) == root / "config" / "global_glossary.yaml"
+
+
+def test_settings_falls_back_to_source_tree_outside_project(monkeypatch, tmp_path):
+    """不在项目根时，回退到源码树里的 config/settings.yaml（供 ~/.local/bin/dub 全局使用）。"""
+    elsewhere = tmp_path / "nowhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.delenv("PODCAST_DUB_SETTINGS", raising=False)
+    cfg = load_settings()
+    repo_root = Path(__file__).resolve().parents[1]
+    assert Path(cfg.db_path) == repo_root / "db" / "jobs.sqlite"

@@ -220,16 +220,34 @@ def _settings_path(explicit: str | Path | None = None) -> Path:
     env = os.environ.get("PODCAST_DUB_SETTINGS")
     if env:
         return Path(env).expanduser()
-    root = Path.cwd()
-    for candidate in (root / "config" / "settings.yaml", root / "config" / "settings.example.yaml"):
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError("找不到 config/settings.yaml（可用 PODCAST_DUB_SETTINGS 指定）")
+    # ① 当前目录优先（显式在原仓库内操作时赢）→ ② 源码树锚定（链接到 ~/.local/bin 的 dub 任意 cwd 可用）
+    search_roots = [Path.cwd(), Path(__file__).resolve().parents[2]]
+    for root in search_roots:
+        for candidate in (root / "config" / "settings.yaml", root / "config" / "settings.example.yaml"):
+            if candidate.exists():
+                return candidate
+    raise FileNotFoundError(
+        "找不到 config/settings.yaml（在项目根执行，或设置 PODCAST_DUB_SETTINGS 指向它）"
+    )
+
+
+def _project_root(cfg_path: Path) -> Path:
+    """settings.yaml 位于 `<root>/config/` 时取 `<root>`，否则取 settings 自身所在目录。"""
+    parent = cfg_path.resolve().parent
+    return parent.parent if parent.name == "config" else parent
+
+
+def _anchor(value: str, root: Path) -> str:
+    """相对路径一律锚定到项目根，使 `dub` 在任意 cwd 下都能找到同一份 workspace/db。"""
+    p = Path(value).expanduser()
+    return str(p) if p.is_absolute() else str(root / p)
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
-    load_dotenv(".env", override=False)
     cfg_path = _settings_path(path)
+    root = _project_root(cfg_path)
+    load_dotenv(root / ".env", override=False)
+    load_dotenv(".env", override=False)
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     cfg = Settings.model_validate(raw)
 
@@ -244,6 +262,12 @@ def load_settings(path: str | Path | None = None) -> Settings:
         or os.environ.get("GRABGPT_API_KEY")
         or ""
     )
+    # 相对路径锚定项目根（否则在别的目录执行 `dub` 会另起一套 workspace/db）
+    cfg.workspace_dir = _anchor(cfg.workspace_dir, root)
+    cfg.db_path = _anchor(cfg.db_path, root)
+    cfg.glossary_path = _anchor(cfg.glossary_path, root)
+    cfg.prompts_dir = _anchor(cfg.prompts_dir, root)
+
     cfg.workspace.mkdir(parents=True, exist_ok=True)
     Path(cfg.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
     return cfg
