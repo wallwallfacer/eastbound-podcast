@@ -101,10 +101,10 @@ def check_disk(cfg: Settings) -> CheckResult:
 
 def check_config(cfg: Settings) -> CheckResult:
     problems = []
-    if not (1 <= cfg.mastering.audio_only_video_fps <= 30):
-        problems.append("audio_only_video_fps 必须在 1..30")
-    if not (cfg.mastering.min_speed_ratio < 1.0 < cfg.mastering.max_speed_ratio):
-        problems.append("变速区间必须包含 1.0")
+    if not (0.0 <= cfg.mastering.min_turn_gap_sec <= cfg.mastering.max_turn_gap_sec <= 5.0):
+        problems.append("min_turn_gap_sec/max_turn_gap_sec 必须满足 0 <= min <= max <= 5")
+    if not (0.0 <= cfg.mastering.tail_pad_sec <= 2.0):
+        problems.append("tail_pad_sec 必须在 0..2")
     if cfg.diarization.num_speakers not in {2, 3}:
         problems.append("diarization.num_speakers 必须是 2 或 3")
     if problems:

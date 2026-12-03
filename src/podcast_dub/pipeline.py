@@ -58,7 +58,6 @@ def run_episode(
     episode_id: str,
     until: str | None = None,
     caffeinate: bool = True,
-    force_no_video: bool = False,
 ) -> dict:
     row = db.get_episode(episode_id)
     if row is None:
@@ -88,7 +87,7 @@ def run_episode(
                 continue
             stage_cls = STAGE_CLASSES[name]
             if name == "s1_ingest":
-                stage: Stage = IngestStage(force_no_video=force_no_video)
+                stage: Stage = IngestStage()
             else:
                 stage = stage_cls()
             if stage.is_complete(ctx):

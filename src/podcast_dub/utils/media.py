@@ -309,32 +309,6 @@ def atempo_chain(ratio: float) -> list[str]:
     return parts
 
 
-def time_stretch(src: str | Path, dst: str | Path, ratio: float, ffmpeg_path: str = "auto") -> Path:
-    """保音调变速：优先 rubberband CLI，缺失时降级 ffmpeg atempo（SPEC Stage 6 6.1）。"""
-    dst = Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if abs(ratio - 1.0) < 1e-4:
-        shutil.copyfile(src, dst)
-        return dst
-    if shutil.which("rubberband"):
-        run(
-            [
-                "rubberband",
-                "--tempo",
-                f"{ratio:.6f}",
-                "-q",
-                str(src),
-                str(dst),
-            ]
-        )
-        return dst
-    ffmpeg(
-        ["-i", str(src), "-filter:a", ",".join(atempo_chain(ratio)), "-ar", "44100", "-ac", "1", str(dst)],
-        ffmpeg_path=ffmpeg_path,
-    )
-    return dst
-
-
 def make_silence(dst: str | Path, duration: float, sample_rate: int = 44100) -> Path:
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -343,33 +317,3 @@ def make_silence(dst: str | Path, duration: float, sample_rate: int = 44100) -> 
     return dst
 
 
-def build_static_cover_canvas(
-    cover: str | Path | None,
-    out: str | Path,
-    resolution: str = "1920x1080",
-    color: str = "#111827",
-    ffmpeg_path: str = "auto",
-) -> Path:
-    out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    w, h = resolution.lower().split("x")
-    if cover and Path(cover).exists():
-        ffmpeg(
-            [
-                "-i",
-                str(cover),
-                "-vf",
-                f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
-                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color={color}",
-                "-frames:v",
-                "1",
-                str(out),
-            ],
-            ffmpeg_path=ffmpeg_path,
-        )
-    else:
-        ffmpeg(
-            ["-f", "lavfi", "-i", f"color=c={color}:s={resolution}:d=1", "-frames:v", "1", str(out)],
-            ffmpeg_path=ffmpeg_path,
-        )
-    return out

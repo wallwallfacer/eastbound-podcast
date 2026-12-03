@@ -1,4 +1,4 @@
-"""Stage 6：三级时间轴对齐 + 混音 + 双语字幕 + 视频封装（SPEC Stage 6）。"""
+"""Stage 6：中文独立时间轴 + 混音 + 双语字幕 + MP3（SPEC Stage 6 / v0.3.0）。"""
 
 from __future__ import annotations
 
@@ -14,22 +14,16 @@ from ..config import Settings
 from ..models import (
     AlignmentItem,
     AlignmentPlan,
+    Chapter,
     TTSManifest,
     TranslatedDocument,
     TranslatedTurn,
 )
-from ..utils.io import atomic_write_json, human_ts
-from ..utils.media import (
-    build_static_cover_canvas,
-    ffmpeg,
-    ffmpeg_has,
-    media_duration,
-    read_wav_mono,
-    resample_linear,
-    time_stretch,
-)
+from ..utils.io import atomic_write_json
+from ..utils.media import ffmpeg, media_duration, read_wav_mono, resample_linear
 from ..utils.progress import ProgressWriter
 from ..utils.subtitles import SubtitleEntry, build_ass, build_srt
+from ..utils.timeline import remap_chapters, remap_turn_starts
 from .base import Stage, StageContext
 
 log = logging.getLogger(__name__)
@@ -41,78 +35,47 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def _assign(
-    turns: list[TranslatedTurn],
-    actual_durations: dict[int, float],
-    cfg: Settings,
-    global_speed: float,
-) -> tuple[list[AlignmentItem], float]:
-    m = cfg.mastering
-    items: list[AlignmentItem] = []
-    prev_end = 0.0
-    for turn in sorted(turns, key=lambda t: t.start):
-        duration = actual_durations.get(turn.turn_id, turn.target_duration)
-        place_start = max(turn.start, prev_end + m.turn_gap_sec)
-        avail = max(0.0, turn.end - place_start)
-        borrowed = 0.0
-        needs_compress = False
-        speed = 1.0
-        if duration > avail:
-            deficit = duration - avail
-            borrowed = min(deficit, m.max_silence_borrow_sec)
-            avail_eff = avail + borrowed
-            if duration > avail_eff and avail_eff > 0:
-                speed_raw = duration / avail_eff * global_speed
-                if speed_raw > m.max_speed_ratio:
-                    needs_compress = True
-                    speed = m.max_speed_ratio
-                else:
-                    speed = speed_raw
-            else:
-                speed = global_speed
-        else:
-            # 音频短于时间窗：保持原速，余量留作静音（不为了填满窗口而放慢语速）
-            speed = global_speed
-        speed = _clamp(speed, m.min_speed_ratio, m.max_speed_ratio)
-        place_end = place_start + duration / speed
-        items.append(
-            AlignmentItem(
-                turn_id=turn.turn_id,
-                place_start=round(place_start, 4),
-                speed_ratio=round(speed, 4),
-                borrowed_sec=round(borrowed, 4),
-                needs_compress=needs_compress,
-            )
-        )
-        prev_end = place_end
-    reference_end = max((t.end for t in turns), default=0.0)
-    drift = prev_end - reference_end
-    return items, drift
-
-
 def compute_alignment_plan(
     turns: list[TranslatedTurn],
     actual_durations: dict[int, float],
     cfg: Settings,
 ) -> AlignmentPlan:
-    """纯函数：静音借用 + 变速 + 全局 drift 校正（不读写文件、不调用 ffmpeg/模型）。"""
+    """纯函数：按中文实测时长顺序拼接，句间只保留原英文停顿（夹在配置区间内）。
+
+    v0.3.0 起不再把中文钉在英文起点上、也不再为凑时间窗变速：
+    中文比英文短是正常的，多出来的时间不会变成句间静音。
+    """
     if not turns:
         return AlignmentPlan()
-    items, drift = _assign(turns, actual_durations, cfg, 1.0)
-    g = 1.0
-    if abs(drift) > cfg.mastering.drift_warn_sec:
-        reference_end = max((t.end for t in turns), default=0.0)
-        planned_end = items[-1].place_start + actual_durations.get(items[-1].turn_id, 0.0) / items[-1].speed_ratio
-        # 只在“超时”方向做全局加速；比原时间轴更短是合法的（余量留静音）
-        if reference_end > 0 and planned_end > reference_end:
-            g = min(planned_end / reference_end, cfg.mastering.drift_global_speed_cap)
-            items, drift = _assign(turns, actual_durations, cfg, g)
-    total = items[-1].place_start + actual_durations.get(items[-1].turn_id, 0.0) / items[-1].speed_ratio
+
+    m = cfg.mastering
+    ordered = sorted(turns, key=lambda t: t.start)
+    items: list[AlignmentItem] = []
+    cursor = 0.0
+    for idx, turn in enumerate(ordered):
+        duration = max(actual_durations.get(turn.turn_id, turn.target_duration), 0.0)
+        place_start = cursor
+        place_end = place_start + duration
+        items.append(
+            AlignmentItem(
+                turn_id=turn.turn_id,
+                place_start=round(place_start, 4),
+                place_end=round(place_end, 4),
+            )
+        )
+        cursor = place_end
+        if idx + 1 < len(ordered):
+            original_pause = ordered[idx + 1].start - turn.end
+            cursor = place_end + _clamp(original_pause, m.min_turn_gap_sec, m.max_turn_gap_sec)
+
+    total = round(items[-1].place_end + m.tail_pad_sec, 3)
+    english_span = round(max(t.end for t in ordered) - min(t.start for t in ordered), 3)
+    ratio = round(total / english_span, 4) if english_span > 0 else 1.0
     return AlignmentPlan(
         items=items,
-        global_speed_ratio=round(g, 4),
-        drift_sec=round(drift, 3),
-        total_duration=round(total, 3),
+        total_duration=total,
+        english_span_sec=max(english_span, 0.0),
+        length_ratio=ratio,
     )
 
 
@@ -128,21 +91,8 @@ def _build_voice_track(
     import soundfile as sf
 
     out = ctx.work / "voice_track.wav"
-    stretch_dir = ctx.work / "stretch"
-    stretch_dir.mkdir(parents=True, exist_ok=True)
-    total_sec = max(plan.total_duration, 0.0) + 0.5
+    total_sec = max(plan.total_duration, 0.0) + 0.1
     total_frames = int(total_sec * MIX_SR) + 1
-
-    entries: dict[int, Path] = {}
-    for item in plan.items:
-        wav = ctx.work / "tts" / f"{item.turn_id}.wav"
-        if abs(item.speed_ratio - 1.0) < 1e-3:
-            entries[item.turn_id] = wav
-        else:
-            dst = stretch_dir / f"{item.turn_id}.wav"
-            if not dst.exists():
-                time_stretch(wav, dst, item.speed_ratio, ctx.cfg.tools.ffmpeg_path)
-            entries[item.turn_id] = dst
 
     with sf.SoundFile(
         str(out), mode="w", samplerate=MIX_SR, channels=2, subtype="FLOAT"
@@ -151,8 +101,8 @@ def _build_voice_track(
         handle.write(np.zeros((1, 2), dtype=np.float32))
         handle.seek(0)
         for item in plan.items:
-            src = entries.get(item.turn_id)
-            if src is None or not Path(src).exists():
+            src = ctx.work / "tts" / f"{item.turn_id}.wav"
+            if not src.exists():
                 continue
             audio, sr = read_wav_mono(src)
             if sr != MIX_SR:
@@ -262,7 +212,9 @@ def _integrated_lufs(ctx: StageContext, path: Path) -> float | None:
     return float(match.group(1)) if match else None
 
 
-def _write_id3(ctx: StageContext, mp3: Path, doc: TranslatedDocument) -> None:
+def _write_id3(
+    ctx: StageContext, mp3: Path, doc: TranslatedDocument, chapters: list[Chapter]
+) -> None:
     from mutagen.id3 import APIC, CHAP, CTOC, ID3, TALB, TIT2, TPE1, TXXX
     from mutagen.mp3 import MP3
 
@@ -274,9 +226,9 @@ def _write_id3(ctx: StageContext, mp3: Path, doc: TranslatedDocument) -> None:
     tags.add(TPE1(encoding=3, text=ctx.meta.channel_name or "PodcastDub"))
     tags.add(TALB(encoding=3, text=ctx.cfg.publisher.podcast_title or "PodcastDub"))
     tags.add(TXXX(encoding=3, desc="episode_id", text=[ctx.meta.episode_id]))
-    if doc.chapters_zh:
+    if chapters:
         children: list[str] = []
-        for i, chapter in enumerate(doc.chapters_zh):
+        for i, chapter in enumerate(chapters):
             element_id = f"ch{i}"
             children.append(element_id)
             tags.add(
@@ -297,118 +249,20 @@ def _write_id3(ctx: StageContext, mp3: Path, doc: TranslatedDocument) -> None:
     audio.save()
 
 
-def _subtitle_entries(
-    doc: TranslatedDocument, durations: dict[int, float], plan: AlignmentPlan
-) -> list[SubtitleEntry]:
+def _subtitle_entries(doc: TranslatedDocument, plan: AlignmentPlan) -> list[SubtitleEntry]:
     by_id = {t.turn_id: t for t in doc.turns}
     out: list[SubtitleEntry] = []
     for item in plan.items:
         turn = by_id.get(item.turn_id)
         if turn is None:
             continue
-        duration = durations.get(item.turn_id, turn.target_duration) / max(item.speed_ratio, 1e-6)
         out.append(
             SubtitleEntry(
                 start=item.place_start,
-                end=item.place_start + duration,
+                end=item.place_end,
                 zh=turn.text_zh,
                 en=turn.text_en,
             )
-        )
-    return out
-
-
-def _render_video(ctx: StageContext, audio: Path, ass_path: Path, audio_dur: float) -> Path | None:
-    cfg = ctx.cfg
-    meta = ctx.meta
-    if not meta.render_video:
-        log.info("render_video=false，跳过视频封装")
-        return None
-    out = ctx.dist / "episode_zh.mp4"
-    m = cfg.mastering
-    has_ass = ffmpeg_has(cfg.tools.ffmpeg_path, "filter", "ass")
-    if not has_ass:
-        log.warning("当前 ffmpeg 缺少 ass/subtitles 滤镜，无法烧录字幕；将输出无字幕视频")
-    vf_parts: list[str] = []
-    if has_ass:
-        vf_parts.append(f"ass={ass_path}")
-    vf_parts.append("format=yuv420p")
-
-    if meta.has_video:
-        video_dur = media_duration(meta.raw_media_path)
-        diff = audio_dur - video_dur
-        if diff > 0.05:
-            vf_parts.insert(0, f"tpad=stop_mode=clone:stop_duration={diff:.3f}")
-        limit = []
-        if video_dur > audio_dur + 0.05:
-            limit = ["-t", f"{audio_dur:.3f}"]
-            log.warning("原视频比配音长 %.2fs，按配音时长截断", video_dur - audio_dur)
-        ffmpeg(
-            [
-                "-i",
-                str(meta.raw_media_path),
-                "-i",
-                str(audio),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-vf",
-                ",".join(vf_parts),
-                "-c:v",
-                m.video_codec,
-                "-b:v",
-                m.video_bitrate,
-                "-c:a",
-                m.video_audio_codec,
-                "-b:a",
-                m.video_audio_bitrate,
-                *limit,
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(out),
-            ],
-            ffmpeg_path=cfg.tools.ffmpeg_path,
-        )
-    else:
-        bg = build_static_cover_canvas(
-            meta.cover_path,
-            ctx.work / "video_bg_1080p.png",
-            m.audio_only_video_resolution,
-            m.cover_canvas_color,
-            cfg.tools.ffmpeg_path,
-        )
-        ffmpeg(
-            [
-                "-loop",
-                "1",
-                "-framerate",
-                str(m.audio_only_video_fps),
-                "-i",
-                str(bg),
-                "-i",
-                str(audio),
-                "-vf",
-                ",".join(vf_parts),
-                "-c:v",
-                m.video_codec,
-                "-b:v",
-                m.video_bitrate,
-                "-r",
-                str(m.audio_only_video_fps),
-                "-c:a",
-                m.video_audio_codec,
-                "-b:a",
-                m.video_audio_bitrate,
-                "-t",
-                f"{audio_dur:.3f}",
-                "-shortest",
-                "-movflags",
-                "+faststart",
-                str(out),
-            ],
-            ffmpeg_path=cfg.tools.ffmpeg_path,
         )
     return out
 
@@ -434,29 +288,38 @@ class MasteringStage(Stage):
 
         plan = compute_alignment_plan(doc.turns, durations, cfg)
         atomic_write_json(ctx.work / "alignment_plan.json", plan)
-        if abs(plan.drift_sec) > cfg.mastering.drift_warn_sec:
-            if plan.global_speed_ratio > 1.0001:
-                log.warning(
-                    "全局时间轴超时 %.2fs（阈值 %.1fs），已应用 %.3fx 全局加速",
-                    plan.drift_sec,
-                    cfg.mastering.drift_warn_sec,
-                    plan.global_speed_ratio,
-                )
-            else:
-                log.warning(
-                    "配音总长比原轴短 %.2fs（阈值 %.1fs），保持原速、差额留静音",
-                    abs(plan.drift_sec),
-                    cfg.mastering.drift_warn_sec,
-                )
+        # 中文轴与英文轴时长不同是正常的；只在明显偏长时提示，不介入
+        if plan.length_ratio > cfg.mastering.length_ratio_warn:
+            log.warning(
+                "中文配音比原节目长 %.0f%%（阈值 %.0f%%），语速/翻译可能偏冗长",
+                (plan.length_ratio - 1.0) * 100,
+                (cfg.mastering.length_ratio_warn - 1.0) * 100,
+            )
+        elif plan.length_ratio < 0.5:
+            log.info("中文配音仅为原节目时长的 %.0f%%（中文信息密度高，正常）", plan.length_ratio * 100)
         progress.tick(1, note="alignment plan")
 
         voice = _build_voice_track(ctx, doc, durations, plan)
         mix = _mix_background(ctx, voice)
         progress.tick(1, note="voice track + bg mix")
 
+        chapters = remap_chapters(doc.chapters_zh, doc.turns, plan, plan.total_duration)
+        atomic_write_json(
+            ctx.work / "timeline.json",
+            {
+                "total_duration": plan.total_duration,
+                "english_span_sec": plan.english_span_sec,
+                "length_ratio": plan.length_ratio,
+                "chapters": [c.model_dump() for c in chapters],
+                "turns": {
+                    str(k): round(v, 4) for k, v in remap_turn_starts(plan).items()
+                },
+            },
+        )
+
         mp3 = ctx.dist / "episode_zh.mp3"
         _loudnorm_two_pass(ctx, mix, mp3)
-        _write_id3(ctx, mp3, doc)
+        _write_id3(ctx, mp3, doc, chapters)
         audio_dur = media_duration(mp3)
         measured_lufs = _integrated_lufs(ctx, mp3)
         if measured_lufs is not None and abs(measured_lufs - cfg.mastering.target_lufs) > 2.0:
@@ -467,13 +330,13 @@ class MasteringStage(Stage):
             )
         progress.tick(1, note=f"mp3 {audio_dur:.1f}s")
 
-        entries = _subtitle_entries(doc, durations, plan)
+        entries = _subtitle_entries(doc, plan)
         build_srt(entries, ctx.dist / "subtitles_bilingual.srt", "bilingual")
         build_srt(entries, ctx.dist / "subtitles_zh.srt", "zh")
         build_srt(entries, ctx.dist / "subtitles_en.srt", "en")
-        ass = build_ass(
+        build_ass(
             entries,
-            ctx.work / "subtitles_bilingual.ass",
+            ctx.dist / "subtitles_bilingual.ass",
             cfg.mastering.subtitle_font,
             cfg.mastering.subtitle_max_zh_chars_per_line,
             cfg.mastering.subtitle_zh_offset_sec,
@@ -481,16 +344,16 @@ class MasteringStage(Stage):
         )
         progress.tick(1, note="subtitles")
 
-        video = _render_video(ctx, mp3, ass, audio_dur)
         log.info(
-            "Stage6 完成：mp3=%.1fs drift=%.2fs video=%s",
+            "Stage6 完成：mp3=%.1fs total=%.1fs 原轴=%.1fs 比例=%.2f",
             audio_dur,
-            plan.drift_sec,
-            video.name if video else "skipped",
+            plan.total_duration,
+            plan.english_span_sec,
+            plan.length_ratio,
         )
         return {
             "elapsed_sec": round(time.time() - started, 2),
             "turns": len(doc.turns),
-            "drift_sec": plan.drift_sec,
+            "length_ratio": plan.length_ratio,
             "device": None,
         }

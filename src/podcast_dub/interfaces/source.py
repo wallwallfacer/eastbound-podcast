@@ -14,9 +14,4 @@ class SourceAdapter(Protocol):
 
     def discover(self, uri: str, latest: int = 1, match: str | None = None) -> list[SourceCandidate]: ...
 
-    def fetch(
-        self,
-        candidate: SourceCandidate,
-        output_dir: Path,
-        force_no_video: bool = False,
-    ) -> EpisodeMeta: ...
+    def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta: ...

@@ -71,11 +71,11 @@ def test_ytdlp_format_switch(cfg, tmp_path):
     source = YtdlpSource(cfg)
     assert source.can_handle("https://x.com/a/status/1") is True
     assert source.can_handle("/local/file.mp4") is False
-    default = source.build_opts(tmp_path, force_no_video=False)
-    assert default["format"] == cfg.ingest.ytdlp_format
-    audio_only = source.build_opts(tmp_path, force_no_video=True)
-    assert audio_only["format"] == cfg.ingest.ytdlp_format_audio_only
-    assert "download_ranges" not in default
+    opts = source.build_opts(tmp_path)
+    # v0.3.0：恒取音轨，不再下载视频流
+    assert opts["format"] == cfg.ingest.ytdlp_format
+    assert "bestaudio" in opts["format"]
+    assert "download_ranges" not in opts
 
 
 def test_ytdlp_section(cfg, tmp_path):

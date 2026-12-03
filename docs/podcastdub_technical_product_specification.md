@@ -1,4 +1,4 @@
-# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.2.1
+# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.0
 
 > **给实现模型（Coding Agent）的阅读指令**：
 > 本文档是单一事实来源（Single Source of Truth）。请严格遵守本文档定义的文件路径、Pydantic 数据结构、SQLite 表结构、接口签名、Prompt 模板与库调用方式。**禁止擅自引入未声明的外部服务、禁止修改数据契约字段名、禁止实现“非目标范围”内的功能。**
@@ -8,9 +8,10 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
-| 0.1.0 | 2026-11-28 | 初稿：7 阶段架构、三源适配、SQLite + Pydantic 契约、CLI 与 doctor 规格。 |
+| 0.3.0 | 2026-12-02 | **紧凑中文时间轴**：Stage 6 改为「中文独立时间轴」——每句起点 = 上一句结束 + 原英文真实停顿（夹在 `min_turn_gap_sec` 0.20s 与 `max_turn_gap_sec` 1.50s 之间），不再把中文锚定英文起点、不再为凑时间窗补静音/变速（实测同一集静音占比 38% → 7.7%）；**停止产出 MP4**（紧凑轴与原视频必然错位），删除视频渲染/封面画布/`time_stretch` 与 `--no-video`；Stage 5 **删除压缩重译机制**（`compress_turn.md`、`needs_compress`、`compressed_by_llm`）；新增 `work/timeline.json` 与 `utils/timeline.py`，transcript/shownotes/ID3 章节统一改用新时间轴，并删除 LLM 自造的时间戳；`render_video` DB 列降级为遗留列（恒 0），metrics `drift_sec` → `length_ratio`。 |
 | 0.2.1 | 2026-12-01 | **实现校准**（在真实 Apple Silicon 环境跑通后回写）：`mlx_whisper` 无 `vad_filter` 参数改为原生 `no_speech_threshold`/`logprob_threshold`；新增 `diarization.engine`（`auto\|pyannote\|embedding`）与**声纹嵌入路径**（2s 短窗 + 全局 KMeans），解决无 `HF_TOKEN` 时 gated pyannote 管线不可用；`ffmpeg` 自动探测（需 `ass` 滤镜 + `h264_videotoolbox`，精简构建自动改用 `imageio-ffmpeg` 静态版）；`torchaudio<2.9` 钉版；`--section` 片段下载、`dub retry --until`、下游产物清理；音频短于时间窗时保持原速、全局 drift 只做加速校正。 |
 | 0.2.0 | 2026-12-01 | 纠错加固：校正 `mlx-audio` 版本与 Qwen3-TTS 调用方式（F1/F2）、补齐 TTS 性能观测（F3）、重写 Stage 6 视频封装与音画对齐（F4/F5）、拆出 `diarization` 配置块并定义设备回退（F6）、修正 Demucs 子进程入口（F7）、新增字数额度闭环校验（F8）、TTS 清单改 JSONL 双写（F9）、定义 `--no-video` 语义（F10）、定义无分离场景的音频来源（F11）、统一 `episode_id`/`rss_guid`/workspace 路径规范（F12）、Pass 1 补章节输入（F13）、`release_memory()` 版本探测（F14）；新增 `probe-tts`/`status` 子命令、分块 diarization、心跳与期望耗时表、第 11 节冻结常量表。 |
+| 0.1.0 | 2026-11-28 | 初稿：7 阶段架构、三源适配、SQLite + Pydantic 契约、CLI 与 doctor 规格。 |
 
 ---
 
@@ -22,7 +23,7 @@
 
 1. **声色保真**：全开源本地零样本语音克隆，保留主持人与嘉宾各自原有声色。
 2. **自然中英混读**：保留科技/商业高频英文术语（如 `LLM`、`PMF`、`Agent`、`Scaling Law`），贴合中文科技听众习惯。
-3. **音画统一一套轨**：通过翻译控字数 + 静音借用 + 温和变速（`0.90x–1.25x`）贴合原时间轴；音频为主，视频仅替换中文配音并烧录中英双语硬字幕（纯音频播客自动用封面图生成静态视频底图）。
+3. **中文独立时间轴（v0.3.0）**：中文语速天然与英文不同，成片按中文自然节奏紧凑拼接，句间只保留原英文真实停顿（夹在 `0.20–1.50s`）；**不再为贴合英文时间轴补静音或变速**，也不再产出 MP4（详见 Stage 6）。
 4. **全自动闭环**：支持单条链接（YouTube、Apple Podcasts 单集页、音频直链）、英文播客 RSS Feed、本地文件输入，支持断点续跑、本地结构化归档（兼容 Obsidian），并通过 S3 兼容存储（Cloudflare R2 / 国内 OSS）与标准播客 `feed.xml` 自动同步上线小宇宙。
 5. **长单集可跑完**：1–3 小时单集**不做时长裁剪**，通过「设备自动选择 + 分块处理 + 30 秒心跳 + 句级/块级断点续跑」保证在 16GB 机器上也能跑完（期望耗时见 8.2 节）。
 
@@ -35,6 +36,7 @@
 - **禁止**支持超过 3 人的强重叠圆桌会议优化（当前聚焦 1v1 访谈，允许 2–3 个说话人槽位以兼容片头旁白/广告）。
 - **禁止**实现多任务并行执行（`dub run --jobs` 仅接受 `1`，并行编排在 Phase 2）。
 - **禁止**实现软字幕开关、字幕多语言扩展、人工审核工作流。
+- **禁止**产出 MP4 / 视频封装（v0.3.0）：紧凑中文时间轴与原视频时长必然不同，音画无法对齐；视频交付留待 Phase 2 的逐句分段时间重定时方案。
 
 ---
 
@@ -95,8 +97,7 @@ podcast-dub/
 │   └── global_glossary.yaml        # 全局科技/商业中英混读术语词库
 ├── prompts/
 │   ├── pass1_profile.md            # Stage 4 Pass 1 全局建档 System Prompt
-│   ├── pass2_translate.md          # Stage 4 Pass 2 批翻译控时长 System Prompt
-│   └── compress_turn.md            # Stage 5 单句超长精简压缩 System Prompt
+│   └── pass2_translate.md          # Stage 4 Pass 2 批翻译控时长 System Prompt
 ├── scripts/
 │   └── smoke_90s.sh                # 用户手动执行的 90 秒端到端冒烟脚本
 ├── src/
@@ -131,7 +132,7 @@ podcast-dub/
 │       │   ├── s3_ref_mining.py    # 阶段3：黄金参考音色自动挖掘
 │       │   ├── s4_translate.py     # 阶段4：两阶段语义翻译与时长预算
 │       │   ├── s5_tts.py           # 阶段5：本地克隆合成 + 自动质检自愈
-│       │   ├── s6_mastering.py     # 阶段6：时间轴对齐 + 混音 + 字幕与视频封装
+│       │   ├── s6_mastering.py     # 阶段6：中文时间轴 + 混音 + 双语字幕
 │       │   └── s7_archive_pub.py   # 阶段7：本地归档 + S3/R2 上传 + RSS 更新
 │       ├── engines/
 │       │   ├── llm_client.py       # OpenAI 兼容 LLM 客户端（重试 + JSON 校验）
@@ -175,10 +176,8 @@ tools:
   ffmpeg_path: "auto"                # auto | 显式路径（auto 要求 ass 滤镜 + h264_videotoolbox）
 
 ingest:
-  # 音视频自适应格式选择器：优先抓 <=1080p 视频+音频，纯音频播客自动回退到 bestaudio/best
-  ytdlp_format: "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/bestaudio/best"
-  # --no-video 时使用的纯音频格式降级串
-  ytdlp_format_audio_only: "bestaudio[ext=m4a]/bestaudio/best"
+  # v0.3.0 只产出音频：恒取音轨，视频源也只下音频（不下载视频流）
+  ytdlp_format: "bestaudio[ext=m4a]/bestaudio/best"
   http_timeout_sec: 60
   user_agent: "PodcastDub/0.2 (+https://github.com/local/podcast-dub)"
   section: null                      # 只下载片段，如 "14-74"（yt-dlp download_ranges）
@@ -264,29 +263,20 @@ tts:
   seed: 42                           # 基础随机种子（重试时 +attempt）
 
 mastering:
-  turn_gap_sec: 0.08                 # 相邻 turn 最小间隔
-  max_silence_borrow_sec: 0.40       # 最多向后借用静音
-  min_speed_ratio: 0.90
-  max_speed_ratio: 1.25
-  drift_warn_sec: 1.5
-  drift_global_speed_cap: 1.05       # 全局 drift 校正的变速上限
+  # --- 中文独立时间轴（v0.3.0）---
+  min_turn_gap_sec: 0.20             # 句间停顿下限（防止两句粘死）
+  max_turn_gap_sec: 1.50             # 句间停顿上限（原英文长空档压到该值）
+  tail_pad_sec: 0.30                 # 末尾留白，避免播放器截断尾音
+  length_ratio_warn: 1.35            # 中文总长/原英文轴 超过该比例仅 WARN
   bg_duck_db: -20.0
   target_lufs: -16.0
   true_peak_db: -1.5
   loudness_range: 11.0
   mp3_bitrate: "192k"
-  render_video: true
-  video_codec: "h264_videotoolbox"
-  video_bitrate: "3500k"
-  video_audio_codec: "aac"
-  video_audio_bitrate: "192k"
-  audio_only_video_fps: 5            # 纯音频播客静态封面视频帧率（5fps 使烧录字幕抖动 <= 0.1s）
-  audio_only_video_resolution: "1920x1080"
-  cover_canvas_color: "#111827"
   subtitle_font: "PingFang SC"
   subtitle_max_zh_chars_per_line: 18
   subtitle_max_en_chars_per_line: 72   # ASS 英文行折行宽度（避免超框）
-  subtitle_zh_offset_sec: 0.0        # 硬字幕整体时间偏移微调
+  subtitle_zh_offset_sec: 0.0        # ASS 字幕整体时间偏移微调
 
 publisher:
   enabled: false                     # MVP 初次本地试跑默认 false，配置完 R2/OSS 后改 true
@@ -360,7 +350,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     channel_name TEXT,
     duration_sec REAL,
     has_video INTEGER NOT NULL DEFAULT 1,  -- 1=原始含视频轨, 0=纯音频播客源
-    render_video INTEGER NOT NULL DEFAULT 1, -- 1=渲染 MP4；--no-video 或 mastering.render_video=false 时为 0
+    render_video INTEGER NOT NULL DEFAULT 0, -- 遗留列（v0.3.0 起不再产出 MP4），恒写 0
     diarize_device TEXT,                   -- 'mps' | 'cpu'，Stage 2 实际使用的设备
     status TEXT NOT NULL DEFAULT 'pending',-- 'pending'|'running'|'completed'|'failed'
     current_stage TEXT DEFAULT 'none',     -- 'none'|'s1'..'s7'
@@ -389,7 +379,7 @@ CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes(status);
 CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_name);
 ```
 
-**列迁移规范**：`db.py` 必须实现幂等的 `ensure_columns(conn, table, {col: ddl})`，用 `PRAGMA table_info` 比对后逐列 `ALTER TABLE ... ADD COLUMN`。v0.1 的旧库升级到 v0.2 时新增 `render_video`、`publish_status`、`diarize_device` 三列，且必须为该库已有行回填默认值。
+**列迁移规范**：`db.py` 必须实现幂等的 `ensure_columns(conn, table, {col: ddl})`，用 `PRAGMA table_info` 比对后逐列 `ALTER TABLE ... ADD COLUMN`。v0.1 的旧库升级到 v0.2 时新增 `render_video`、`publish_status`、`diarize_device` 三列，且必须为该库已有行回填默认值；v0.3.0 只把 `render_video` 降级为遗留列（恒 0），**不删列**以避免旧库迁移。
 
 **`source_uri` 唯一冲突处理**：`dub add` 捕获 `sqlite3.IntegrityError` 或先 `SELECT` 预检，命中时**打印既有 `episode_id` 并跳过**（`rich` 提示 `已存在，跳过：<episode_id>`），禁止静默丢弃。
 
@@ -404,7 +394,7 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
 | `rtf_avg` | float\|null | 平均实时率（S5，`real_time_factor` 均值） |
 | `peak_mem_mb` | float\|null | 观测到的峰值内存（S5） |
 | `device` | str\|null | 实际计算设备（`mps`/`cpu`） |
-| `drift_sec` | float\|null | 最终全局时间轴漂移（S6） |
+| `length_ratio` | float\|null | 中文配音总长 / 原英文轴总长（S6，紧凑轴下通常 0.5–1.0） |
 
 ### 4.4 核心 Pydantic 数据契约 (`src/podcast_dub/models.py`)
 
@@ -423,7 +413,6 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
    - `description_en: str`
    - `original_chapters: list[Chapter]`（`start_sec`, `end_sec`, `title`；无章节时为 `[]`，禁止 `None`）
    - `has_video: bool`（由 `ffprobe` 实际探测源文件是否含真实视频轨写入，纯音频播客必须为 `False`）
-   - `render_video: bool`（Stage 1 决定：`has_video and cfg.mastering.render_video and not force_no_video`）
    - `raw_media_path: str`（Stage 1 落盘的原始媒体文件路径，如 `work/raw_media.mp4` 或 `work/raw_media.mp3`）
    - `cover_path: str | None`（封面图本地路径，如 `work/cover.jpg`）
 
@@ -447,11 +436,11 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
 
 5. **`TTSManifest` (`work/tts_manifest.json`)**：
    - `items: list[TTSChunkResult]`
-   - `TTSChunkResult` 字段：`turn_id: int`, `speaker: str`, `wav_path: str`, `actual_duration: float`, `target_duration: float`, `sample_rate: int`, `rtf: float | None`, `peak_memory_mb: float | None`, `token_count: int | None`, `attempts: int`, `compressed_by_llm: bool`, `qc_status: Literal["pass", "regen", "compressed", "failed"]`, `qc_flags: list[str]`（如 `["speed_retry", "compress_llm", "ref_fallback"]`）
+   - `TTSChunkResult` 字段：`turn_id: int`, `speaker: str`, `wav_path: str`, `actual_duration: float`, `target_duration: float`, `sample_rate: int`, `rtf: float | None`, `peak_memory_mb: float | None`, `token_count: int | None`, `attempts: int`, `qc_status: Literal["pass", "regen", "compressed", "failed"]`（`"compressed"` 仅 v0.2.x 遗留值）, `qc_flags: list[str]`（如 `["speed_retry", "ref_fallback"]`）
 
 6. **`AlignmentItem` / `AlignmentPlan`（Stage 6 纯函数契约，不落盘）**：
-   - `AlignmentItem`: `turn_id: int`, `place_start: float`, `speed_ratio: float`, `borrowed_sec: float`, `needs_compress: bool`
-   - `AlignmentPlan`: `items: list[AlignmentItem]`, `global_speed_ratio: float`, `drift_sec: float`, `total_duration: float`
+   - `AlignmentItem`: `turn_id: int`, `place_start: float`, `place_end: float`（**无变速、无借静音、无压缩标记**）
+   - `AlignmentPlan`: `items: list[AlignmentItem]`, `total_duration: float`, `english_span_sec: float`, `length_ratio: float`
 
 7. **`ProgressSnapshot` (`work/progress.json`，心跳）**：
    - `stage: str`（`s1`..`s7`）
@@ -493,16 +482,16 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
   │   ├── tts_manifest.jsonl       # 追加式真相来源
   │   ├── tts_manifest.json        # 原子快照（每 25 条 + 结束时）
   │   ├── alignment_plan.json
-  │   ├── subtitles_bilingual.ass
-  │   ├── video_bg_1080p.png
+  │   ├── timeline.json           # 中文时间轴 + 重映射章节（S6 写，S7 读）
+  │   ├── subtitles_bilingual.ass # 中间生成物（同时拷一份到 dist）
   │   ├── probe/                   # dub probe-tts 试听样音
   │   └── progress.json
-  └── dist/                       # 终产物
+  └── dist/                       # 终产物（v0.3.0 起无 MP4）
       ├── episode_zh.mp3
-      ├── episode_zh.mp4
       ├── subtitles_bilingual.srt
       ├── subtitles_zh.srt
       ├── subtitles_en.srt
+      ├── subtitles_bilingual.ass
       ├── transcript.md
       └── shownotes.md
   ```
@@ -530,7 +519,7 @@ class SourceCandidate(BaseModel):
 class SourceAdapter(Protocol):
     def can_handle(self, uri: str) -> bool: ...
     def discover(self, uri: str, latest: int = 1, match: str | None = None) -> list[SourceCandidate]: ...
-    def fetch(self, candidate: SourceCandidate, output_dir: Path, force_no_video: bool = False) -> EpisodeMeta: ...
+    def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta: ...
 
 # interfaces/tts.py
 class TTSEngine(Protocol):
@@ -565,14 +554,14 @@ class Publisher(Protocol):
      - 频道名取 `feed.feed.get("title")`，频道封面取 `feed.feed.get("image", {}).get("href")` 或 `itunes_image`。
      - 遍历 `feed.entries`（按发布时间倒序）：从 `entry.enclosures` 中提取首个 `type` 以 `audio/` 开头或后缀为 `.mp3`/`.m4a`/`.wav` 的 `href` 作为 `source_uri`；`rss_item_guid` 取 `entry.get("id")`；若指定 `--match <keyword>`，按大小写不敏感子串过滤 `entry.title`；截取前 `latest` 条（默认 `1`）。
      - 单集封面优先取 `entry.get("image", {}).get("href")`，否则回退到频道封面；音频直链与封面图通过 `httpx` 流式下载（带重定向跟随与重试）保存到 `work/raw_media<ext>` 与 `work/cover.jpg`。
-   - **纯音频语义**：该适配器产出的单集**恒为** `has_video=False`；`force_no_video` 对其无额外影响。
+   - **纯音频语义**：该适配器产出的单集**恒为** `has_video=False`。
 3. **`YtdlpSource` (`ytdlp_source.py`)**：
    - **触发条件**：所有其余 `http://` 或 `https://` 链接（含 YouTube 视频、Apple Podcasts 单集页、Buzzsprout / Libsyn / Substack 页面、音频直链）。
 
-   - **自适应格式铁律**：`format` 必须来自配置，`force_no_video=True` 时使用纯音频降级串：
+   - **只取音轨铁律（v0.3.0）**：`format` 必须来自配置，且默认只取音轨（视频源也只下音频）：
 
      ```python
-     fmt = cfg.ingest.ytdlp_format_audio_only if force_no_video else cfg.ingest.ytdlp_format
+     fmt = cfg.ingest.ytdlp_format          # 默认 "bestaudio[ext=m4a]/bestaudio/best"
      ydl_opts = {
          "format": fmt,
          "outtmpl": str(work_dir / "raw_media.%(ext)s"),
@@ -585,7 +574,7 @@ class Publisher(Protocol):
      ```
 
    - **探测视频轨**：下载完成后，扫描 `work/raw_media.*`（排除 `.info.json` 与图片后缀），使用 `ffprobe` 检查是否存在真实视频流（排除仅 1 帧的 ID3 封面流：`avg_frame_rate != "0/0"` 且 `codec_name not in {"mjpeg", "png", "webp"}`），据此准确写入 `meta.has_video`。若生成了 `.webp` 缩略图，用 `ffmpeg` 转为 `work/cover.jpg`。
-   - **`--no-video` 语义（F10）**：`force_no_video=True` 时 ① `format` 降级为 `cfg.ingest.ytdlp_format_audio_only`；② 仍执行 `ffprobe` 探测，但 `meta.has_video` 强制为 `False`；③ `meta.render_video = False`，Stage 6 跳过 MP4 渲染（MP3 / 字幕 / Markdown 照常产出；封面图仅用于 MP3 ID3 与 RSS `itunes:image`）。
+   - **只取音轨（v0.3.0，取代 F10 的 `--no-video`）**：`format` 恒定 `cfg.ingest.ytdlp_format`（默认 `bestaudio[ext=m4a]/bestaudio/best`），视频源也只下载音轨；`meta.has_video` 仅记录来源信息（由 `ffprobe` 探测），不再影响下游；**MP4 不再产出**，封面图只用于 MP3 ID3 与 RSS `itunes:image`。
 
 ---
 
@@ -593,11 +582,10 @@ class Publisher(Protocol):
 
 ### Stage 1: `s1_ingest.py` — 多源素材拉取与标准化
 
-- 按 `LocalSource` -> `PodcastRssSource` -> `YtdlpSource` 顺序匹配适配器拉取原始媒体与元数据，`force_no_video` 贯穿到 `fetch()`。
+- 按 `LocalSource` -> `PodcastRssSource` -> `YtdlpSource` 顺序匹配适配器拉取原始媒体与元数据。
 - 使用 `ffmpeg` 从 `meta.raw_media_path` 统一抽离：
   - `work/audio_16k_mono.wav`（`16000 Hz`, 单声道 `pcm_s16le`）
   - `work/audio_44k_stereo.wav`（`44100 Hz`, 立体声 `pcm_s16le`）
-- 计算并写入 `meta.render_video`（`has_video and cfg.mastering.render_video and not force_no_video`）。
 - 原子写入 `meta.json`；重跑时若 `meta.json` 与两份 WAV 均存在则跳过。
 
 ### Stage 2: `s2_asr_diarize.py` — 人声分离 + 转写 + 说话人分离
@@ -759,109 +747,95 @@ sf.write(str(out_wav_path), audio, samplerate=sr, subtype="PCM_16")
 **5.3 自愈与压缩触发**
 
 - 质检失败 → 换 `seed`（`42 + attempt`）重试至 `tts.max_retries_per_segment` 次，`qc_flags += ["speed_retry"]`。
-- **压缩由对齐计划决定，不设第二套标准**：Stage 6 的 `compute_alignment_plan` 在 Stage 5 首轮合成后先跑一次预演（仅用已合成 turn 的长度），对判定 `needs_compress == True` 的 turn，调用 `prompts/compress_turn.md` 精简压字后重跑 1 次，`qc_flags += ["compress_llm"]`、`compressed_by_llm = True`。`tts.duration_deviation_tolerance` 只用于早期 WARN 日志。
+- **v0.3.0 起不再有「压缩重译」**：紧凑时间轴下不存在"超时间窗"这回事（中文长就是长），因此删除 `prompts/compress_turn.md`、`needs_compress` 预演与 `compressed_by_llm` 标记。`tts.duration_deviation_tolerance` / `duration_undershoot_tolerance` 仍用于识别 TTS 失控（如合成时长超过 `target_duration` 40%）并触发重合成。
 - 每 `tts.cache_clear_interval` 句调用一次 `release_memory()`。
 
 **5.4 清单双写（F9，避免 3 小时单集 O(n²) 写放大）**
 
 - `work/tts_manifest.jsonl`：每句完成即追加一行 JSON 并 `flush()`，为**恢复时的唯一真相来源**。
 - `work/tts_manifest.json`：每 25 条与阶段结束时，用 JSONL 全量重建后原子写入（`TTSManifest` 快照，仅供外部查看与测试断言）。
-- 断点续跑：启动时读取 JSONL，已 `qc_status in {"pass","compressed"}` 且 WAV 文件存在的 `turn_id` 直接跳过重合成；JSONL 末尾若存在半行（无换行结尾）则截断丢弃。
+- 断点续跑：启动时读取 JSONL，已 `qc_status in {"pass","compressed"}` 且 WAV 文件存在的 `turn_id` 直接跳过重合成（`"compressed"` 仅为 v0.2.x 遗留值，保留以兼容旧 workspace）；JSONL 末尾若存在半行（无换行结尾）则截断丢弃。
 
 **5.5 QC 与 metrics**：每次合成记录 `result.real_time_factor`、`peak_memory_usage`、`token_count`，阶段结束时聚合为 `rtf_avg` / `peak_mem_mb` 写入 `stage_runs.metrics_json`。
 
 **5.6 `dub probe-tts`（试听保险）**：对每位说话人各渲染 3 句（取该说话人 `text_zh` 最长的 3 个 turn）到 `work/probe/<SPEAKER_ID>_<turn_id>.wav`，不做质检门禁、不进 `tts_manifest.jsonl`，供人工在跑全量 TTS 前确认跨语种克隆声色。
 
-### Stage 6: `s6_mastering.py` — 统一音画时间轴、混音与双语字幕封装
+### Stage 6: `s6_mastering.py` — 中文独立时间轴、混音与双语字幕
 
-**6.1 三级对齐（纯函数 `compute_alignment_plan`，输入 `TranslatedTurn` 列表 + 实际合成时长，输出 `AlignmentPlan`）**
+> **v0.3.0 铁律**：中文语速与英文本来就不同，**中文比英文短是正常的**。禁止把中文句钉在英文起点上、禁止为凑时间窗补静音、禁止为塞进时间窗变速。
+
+**6.1 中文独立时间轴（纯函数 `compute_alignment_plan`，输入 `TranslatedTurn` 列表 + 实际合成时长，输出 `AlignmentPlan`）**
 
 ```python
-prev_end = 0.0
-for turn in turns_sorted_by_start:
-    place_start = max(turn.start, prev_end + cfg.mastering.turn_gap_sec)   # ① 至少 80ms 间隔
-    avail = turn.end - place_start
-    d = actual_duration[turn.turn_id]
-    borrowed, needs_compress, speed = 0.0, False, 1.0
-    if d > avail:
-        deficit = d - avail
-        borrowed = min(deficit, cfg.mastering.max_silence_borrow_sec)      # ② 向后借静音 <= 0.40s
-        avail_eff = avail + borrowed
-        if d > avail_eff:
-            speed_raw = d / avail_eff
-            if speed_raw > cfg.mastering.max_speed_ratio:                  # ③ > 1.25 回退 Stage 5 压缩
-                needs_compress, speed = True, cfg.mastering.max_speed_ratio
-            else:
-                speed = speed_raw
-    else:
-        speed = 1.0                                                        # 比窗口短 -> 保持原速，余下留静音
-    prev_end = place_start + d / speed
-# 全局漂移校正：只对“超时”方向加速；比原轴更短是合法的（余量留静音）
-drift = prev_end - last_turn.end
-g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.end \
-    else min(prev_end / last_turn.end, cfg.mastering.drift_global_speed_cap)
-# 应用 g 后重算一遍（同一次扫描），逐 item speed 仍 clamp 到 [min_speed_ratio, max_speed_ratio]
+cursor = 0.0
+ordered = sorted(turns, key=lambda t: t.start)
+for i, turn in enumerate(ordered):
+    d = max(actual_duration[turn.turn_id], 0.0)          # TTS 实测时长，恒不变速
+    items.append(AlignmentItem(turn.turn_id, cursor, cursor + d))
+    cursor += d
+    if i + 1 < len(ordered):
+        pause = ordered[i+1].start - turn.end             # 原英文两句之间的真实停顿
+        cursor += clamp(pause, cfg.mastering.min_turn_gap_sec, cfg.mastering.max_turn_gap_sec)
+
+total_duration = items[-1].place_end + cfg.mastering.tail_pad_sec
+english_span   = max(t.end) - min(t.start)
+length_ratio   = total_duration / english_span
 ```
 
-- `|drift| > mastering.drift_warn_sec` 时记 WARN 并把 `drift_sec` 写入 metrics。
-- 变速实现：优先 `pyrubberband`（保音调）；`rubberband` CLI 缺失时降级 `ffmpeg atempo`（`0.5–2.0` 区间内单级即可）。
+- 句间停顿取**原英文真实间隔**，夹在 `[min_turn_gap_sec, max_turn_gap_sec]`（默认 `[0.20, 1.50]`）：下限防止两句粘死，上限把源里的长空档压掉。
+- 首句从 `0.0s` 起；末尾留 `tail_pad_sec`（默认 `0.30s`）避免播放器截断尾音。
+- 不读写文件、不调 ffmpeg：S6 与测试共用同一函数。
+- `length_ratio > mastering.length_ratio_warn`（默认 `1.35`）时记 WARN「中文配音比原节目长 N%」；`< 0.5` 时 info 提示「中文信息密度高，正常」。**只观测，不介入**。
 
 **6.2 播客音频导出**
 
 - `separation.enabled == true`：`audio_bg.wav` 以 `mastering.bg_duck_db` 压低后与配音轨回混。
 - `separation.enabled == false`（F11）：**不混背景**（避免把原英文人声混回成品），成品仅含配音轨。
+- 配音轨拼装：按 `AlignmentPlan` 的 `place_start` 把 `work/tts/<turn_id>.wav` 逐句写入 44.1kHz 立体声 FLOAT 缓冲，长度 = `total_duration`。**无 time-stretch 步骤**。
 - 两遍 `loudnorm` 保证响度准确：
-  1. 测量：`ffmpeg -i mix.wav -af loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json -f null -`，解析 stderr 末尾 JSON 的 `input_i` / `input_tp` / `input_lra` / `input_thresh` / `target_offset`；
+  1. 测量：`ffmpeg -i mix.wav -af loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json -f null -`，用正则从 stderr 提取 `input_i` / `input_tp` / `input_lra` / `input_thresh` / `target_offset`（ffmpeg 的 JSON 每行带 `[Parsed_loudnorm_0 @ ...]` 前缀，不能直接 `json.loads`）；
   2. 应用：`-af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<...>:measured_TP=<...>:measured_LRA=<...>:measured_thresh=<...>:offset=<...>:linear=true`。
   （`I/TP/LRA` 取自 `mastering.target_lufs` / `true_peak_db` / `loudness_range`）
-- 导出 `dist/episode_zh.mp3`（`-c:a libmp3lame -b:a <mp3_bitrate>`），写入 ID3 封面（`work/cover.jpg`）与章节（`chapters_zh` → `mutagen.id3.CHAP`）。
+- 导出 `dist/episode_zh.mp3`（`-c:a libmp3lame -b:a <mp3_bitrate>`），写入 ID3 封面（`work/cover.jpg`）与章节。
 
-**6.3 字幕（三份 SRT + 一份 ASS）**
+**6.3 章节与时间戳重映射（`utils/timeline.py`）**
+
+- `remap_chapters(chapters, turns, plan, total)`：章节起点 = 覆盖该英文时刻的那一句在新轴上的 `place_start`；相邻章节若撞到同一句，顺延到下一个更晚的句起点；末章终点 = `total_duration`。结果严格单调、落在 `[0, total]` 内。
+- `remap_turn_starts(plan)`：`turn_id -> place_start`，供 transcript 打时间戳。
+- `strip_llm_timestamps(md)`：删除 LLM 在 `shownotes_md` 里自造的时间戳（Prompt 已被要求不输出时间，这里是二次保险）。
+- S6 把结果写 `work/timeline.json`（S7 复用）：
+
+  ```json
+  {"total_duration": 117.7, "english_span_sec": 180.0, "length_ratio": 0.65,
+   "chapters": [{"start_sec": 0.0, "end_sec": 9.72, "title": "..."}],
+   "turns": {"1": 0.0, "2": 9.72}}
+  ```
+
+- ID3 `CHAP`/`CTOC` 使用重映射后的章节，**不使用** `chapters_zh` 的英文轴时间。
+
+**6.4 字幕（三份 SRT + 一份 ASS）**
 
 - `dist/subtitles_bilingual.srt`：每条两行（第 1 行中文，第 2 行英文），用于发行与校对。
 - `dist/subtitles_zh.srt`、`dist/subtitles_en.srt`：单语版本。
-- `work/subtitles_bilingual.ass`：烧录用，`Style` 使用 `mastering.subtitle_font`（`PingFang SC`），时间轴来自 `AlignmentPlan` 的 `place_start` 与实际时长。
+- `dist/subtitles_bilingual.ass`：供播放器加载的双语样式字幕（v0.3.0 不再烧录），`Style` 使用 `mastering.subtitle_font`（`PingFang SC`），时间轴直接取 `place_start` / `place_end`。
   - 中文行**均分折行**（`ceil(len/limit)` 行，避免末行只剩 1 字）；英文行按 `subtitle_max_en_chars_per_line` 折行。
-  - 版面：`ZH` 字号 56 / `MarginV=150`，`EN` 字号 38 / `MarginV=45`，两级分开排列，避免中英多行互相压字（实测 1080p 下 2 行中文 + 2 行英文不重叠）。
+  - 版面：`ZH` 字号 56 / `MarginV=150`，`EN` 字号 38 / `MarginV=45`，两级分开排列，避免中英多行互相压字。
 
-**6.4 视频封装（`render_video == False` 时整体跳过）**
+**6.5 不再产出视频（v0.3.0）**
 
-- **分支 A（`meta.has_video == True`）**：
-  - 视频时长 := 配音音频时长（F5）。
-  - `video_dur > audio_dur`：加 `-t <audio_dur>` 截断视频并记 WARN。
-  - `video_dur < audio_dur`：视频滤镜追加 `tpad=stop_mode=clone:stop_duration=<audio_dur - video_dur>` 冻帧补齐。
-  - 命令骨架（硬烧双语字幕、音频转 AAC）：
+紧凑时间轴与原视频时长必然不同（实测 180s 原片 → 117.7s 配音），任何"原视频 + 配音"的组合都会音画内容错位。因此：
 
-    ```bash
-    ffmpeg -y -i work/raw_media.mp4 -i dist/episode_zh.mp3 \
-      -map 0:v:0 -map 1:a:0 \
-      -vf "ass=work/subtitles_bilingual.ass,format=yuv420p[,tpad=stop_mode=clone:stop_duration=<diff>]" \
-      -c:v h264_videotoolbox -b:v 3500k \
-      -c:a aac -b:a 192k \
-      -t <audio_dur> -shortest -movflags +faststart dist/episode_zh.mp4
-    ```
+- **删除**分支 A（原视频重封装）、分支 B（静态封面画布）、`build_static_cover_canvas()`、`time_stretch()`、`--no-video` 与 `mastering.render_video` 等全部视频配置项。
+- `dist/` 产物只有：`episode_zh.mp3`、三份 SRT、`subtitles_bilingual.ass`、`transcript.md`、`shownotes.md`。
+- 若将来需要视频，应按「逐句裁剪 + 变速 + 拼接」的分段时间重定时方案另行设计（Phase 2）。
 
-  - **禁止** `-c:a copy`（把 MP3 直接塞进 MP4，播放器/平台兼容性差）。
-- **分支 B（`meta.has_video == False`，纯音频播客兜底）**：
-  - 准备底图 `work/video_bg_1080p.png`：有封面 → `scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=<cover_canvas_color>`；无封面 → `color=c=<cover_canvas_color>:s=1920x1080:d=1` 生成纯深色底图。
-  - 命令骨架：
-
-    ```bash
-    ffmpeg -y -loop 1 -framerate 5 -i work/video_bg_1080p.png -i dist/episode_zh.mp3 \
-      -vf "ass=work/subtitles_bilingual.ass,format=yuv420p" \
-      -c:v h264_videotoolbox -b:v 3500k -r 5 \
-      -c:a aac -b:a 192k \
-      -t <audio_dur> -shortest -movflags +faststart dist/episode_zh.mp4
-    ```
-
-  - 帧率必须取 `mastering.audio_only_video_fps`（默认 `5`）。**禁止** `-framerate 1`：1fps 下字幕事件只能落在整秒，硬字幕会抖动 ±1s。
-
-**6.5 metrics**：`drift_sec`、`turns`、`elapsed_sec`、`device` 写入 `stage_runs.metrics_json`。
+**6.6 metrics**：`length_ratio`、`turns`、`elapsed_sec`、`device` 写入 `stage_runs.metrics_json`。
 
 ### Stage 7: `s7_archive_pub.py` — 本地归档与小宇宙 RSS 自动上线
 
-- 总是生成 `dist/transcript.md`（Obsidian YAML Frontmatter：`episode_id`、`title_en`、`title_zh`、`source_uri`、`channel_name`、`duration_sec`、`upload_date`、tags）与 `dist/shownotes.md`（`summary_zh` + `shownotes_md` + `disclaimer_footer`）。
-- `publisher.enabled == true` 时通过 `boto3` 上传 MP3、MP4（若存在）、封面与 `feed.xml`：
+- 总是生成 `dist/transcript.md`（Obsidian YAML Frontmatter：`episode_id`、`title_en`、`title_zh`、`source_uri`、`channel_name`、`duration_sec`、`upload_date`、`source_type`、tags）与 `dist/shownotes.md`（`summary_zh` + `strip_llm_timestamps(shownotes_md)` + `## 章节`（取 `work/timeline.json` 重映射后的真实时间）+ `原节目` + `disclaimer_footer`）。
+- 两者的时间戳一律取 `work/timeline.json`（缺失时回退 `turn.start`，兼容旧 workspace）。
+- `publisher.enabled == true` 时通过 `boto3` 上传 MP3、封面与 `feed.xml`（v0.3.0 不再有 MP4）：
   - **幂等**：本地记录每个 key 的 `etag` 与 `size`（存 `work/s3_state.json`），与本地文件一致则跳过上传，记入返回值的 `skipped` 列表。
   - **`feed.xml` 字段清单**（必须逐项存在）：
     - 根：`<rss version="2.0">`，命名空间 `xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"`、`xmlns:atom="http://www.w3.org/2005/Atom"`、`xmlns:content="http://purl.org/rss/1.0/modules/content/"`；
@@ -877,9 +851,9 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 | 命令 | 行为说明 |
 | :--- | :--- |
 | `dub doctor [--deep]` | 运行 Apple Silicon 环境自检（详见 10.2 节）。`--deep` 额外真实加载 pyannote 与 TTS 模型各一次（耗时长、需要 HF Token，**不进 CI**）。 |
-| `dub add <uri> [--latest N] [--match <kw>] [--no-video] [--force] [--section a-b] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。`--no-video` 语义见 5.2 节 F10；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
-| `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`render_video` 与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
-| `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
+| `dub add <uri> [--latest N] [--match <kw>] [--force] [--section a-b] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。下载恒只取音轨（见 5.2 节）；`--section a-b` 只下载片段（yt-dlp `download_ranges`，单位秒）。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
+| `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`has_video`（源是否视频）与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
+| `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |
 | `dub probe-tts --id <episode_id> [--turns-per-speaker 3]` | 对每位说话人渲染试听样音到 `work/probe/`（见 5.6 节 Stage 5），不写清单、不做质检门禁。 |
 | `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。 |
@@ -909,7 +883,7 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 | S3 参考音挖掘 | < 1 min | 纯 numpy |
 | S4 两阶段翻译 | 3–8 min | 依赖 LLM 网络与限速 |
 | S5 TTS 合成 + 质检 | **实测 M3 Pro 18GB：约 25–40s/句**（模型内部 `real_time_factor` 仅 0.05–0.24，固定开销在 mlx-audio 的每次调用上）；1 小时单集约 2.5–4 小时 | RTF 与 `peak_mem_mb` 写入 metrics；Phase 2 优化方向见下 |
-| S6 对齐 + 混音 + 视频 | 5–15 min | 视频分支 A 显著更久 |
+| S6 时间轴 + 混音 + 字幕 | 1–3 min | v0.3.0 不再编码视频，明显变快 |
 | S7 归档 + 上传 | < 2 min | 本地上传受带宽限制 |
 
 判据：某阶段墙钟超过上表上限 3 倍且 `progress.json.done` 长时间不变 → 视为疑似卡死，日志提示用户用 `dub status` 检查。
@@ -982,22 +956,7 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 }
 ```
 
-### 9.3 `prompts/compress_turn.md`（Stage 5：单句超时长精简自愈）
-
-```markdown
-你是中文播客配音精简专家。以下这句中文配音在合成音频后时长超出了原视频时间窗，需要压缩字数。
-
-### 输入
-- `text_zh`：原中文译文
-- `target_max_chars`：精简后的字数上限
-- `current_duration` / `target_duration`：当前合成时长与时间窗长度（秒）
-
-### 要求
-1. 将输入的 `text_zh` 精简压缩约 25%–30% 的字数，且不超过 `target_max_chars`。
-2. 必须保留核心事实、因果逻辑与关键英文专业术语（如 LLM、PMF、Agent 等）。
-3. 保持自然流畅的口语表达，不能变成电报体或残缺病句。
-4. 严格输出 JSON：`{"text_zh": "精简后的中文译文"}`，不要输出任何其他内容。
-```
+> **v0.3.0**：原 9.3 `prompts/compress_turn.md`（单句超时长精简）已随压缩机制一并删除，`prompts/` 目录只保留 `pass1_profile.md` 与 `pass2_translate.md`。
 
 ---
 
@@ -1008,7 +967,7 @@ g = 1.0 if abs(drift) <= cfg.mastering.drift_warn_sec or prev_end <= last_turn.e
 ```toml
 [project]
 name = "podcast-dub"
-version = "0.2.1"
+version = "0.3.0"
 description = "Fully automated open-source English-to-Chinese interview dubbing pipeline for Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -1076,7 +1035,7 @@ pythonpath = ["src"]
 5. **核心 AI 与播客库导入**：依次 `importlib.import_module` 检查 `mlx.core`、`mlx_whisper`、`mlx_audio`、`demucs`、`pyannote.audio`、`sklearn`、`feedparser`。任意缺失标 `FAIL`。
 6. **必需环境变量**：检查 `LLM_API_KEY` 与 `HF_TOKEN` 非空（绝不打印明文值，仅显示已设置/缺失）。缺失标 `FAIL`（附带 Pyannote Hugging Face 协议同意指引）。
 7. **workspace 磁盘空间**：`shutil.disk_usage(cfg.workspace_dir)`，剩余 < `doctor.min_free_disk_gb` GB 标 `WARN`（3 小时单集峰值占用可达 10–15 GB）。
-8. **配置合法性**：`1 <= mastering.audio_only_video_fps <= 30` 否则 `FAIL`；`min_speed_ratio < 1.0 < max_speed_ratio` 否则 `FAIL`；`diarization.num_speakers in {2,3}` 否则 `FAIL`。
+8. **配置合法性**：`0 <= mastering.min_turn_gap_sec <= max_turn_gap_sec <= 5.0` 否则 `FAIL`；`0 <= tail_pad_sec <= 2.0` 否则 `FAIL`；`diarization.num_speakers in {2,3}` 否则 `FAIL`。
 9. **发布器凭证（条件检查）**：仅当 `settings.yaml` 中 `publisher.enabled == true` 时，检查 `S3_ACCESS_KEY_ID`、`S3_SECRET_ACCESS_KEY` 与 `public_base_url` 非空；否则显示 `SKIP (publisher disabled)`。
 10. **`--deep` 附加检查**（默认关闭）：真实实例化 `pyannote/speaker-diarization-3.1` 与 `mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`（仅 `load()` 后立即 `unload()`），确认权重可下载、`HF_TOKEN` 有效、显存可容纳。任何异常标 `FAIL` 并打印异常的末行。
 
@@ -1109,17 +1068,14 @@ pythonpath = ["src"]
 | 19 | 句内静音上限 | `2.0s` | `tts.max_internal_silence_sec` | S5 |
 | 20 | 时长偏离容忍 | `+40%` / `-50%` | `tts.duration_deviation_tolerance` / `duration_undershoot_tolerance` | S5（仅告警） |
 | 21 | MLX 缓存清理间隔 | 每 `50` 句 | `tts.cache_clear_interval` | S5 |
-| 22 | 相邻 turn 最小间隔 | `0.08s` | `mastering.turn_gap_sec` | S6 |
-| 23 | 静音借用上限 | `0.40s` | `mastering.max_silence_borrow_sec` | S6 |
-| 24 | 变速区间 | `0.90x–1.25x` | `mastering.min_speed_ratio` / `max_speed_ratio` | S6 |
-| 25 | 全局 drift 校正上限 | `1.05x` | `mastering.drift_global_speed_cap` | S6 |
-| 26 | drift 告警阈值 | `1.5s` | `mastering.drift_warn_sec` | S6 |
-| 27 | 背景压低 | `-20.0 dB` | `mastering.bg_duck_db` | S6 |
-| 28 | 响度目标 | `-16 LUFS` / TP `-1.5 dBTP` / LRA `11` | `mastering.target_lufs` / `true_peak_db` / `loudness_range` | S6 |
-| 29 | 纯音频视频帧率 | `5 fps` | `mastering.audio_only_video_fps` | S6 |
-| 30 | 中文字幕单行上限 | `18` 字 | `mastering.subtitle_max_zh_chars_per_line` | S6 |
-| 31 | 心跳间隔 | `30s` | `pipeline.heartbeat_sec` | 全阶段 |
-| 32 | 压缩比例（Prompt 内） | 精简 `25%–30%` | `prompts/compress_turn.md` 正文 | S5 |
-| 33 | 声纹嵌入窗口 | `2.0s`（每 turn 1 个居中窗口） | `diarization.embed_window_sec` / `embed_windows_per_turn` | S2 |
-| 34 | 每类最少样本数 | `2`（不足则退化为单说话人） | 由 `diarization.num_speakers` 与样本数推导 | S2 |
-| 35 | 重试种子步长 | `+1/次` | `tts.seed` | S5 |
+| 22 | 句间停顿下限 | `0.20s` | `mastering.min_turn_gap_sec` | S6 |
+| 23 | 句间停顿上限 | `1.50s` | `mastering.max_turn_gap_sec` | S6 |
+| 24 | 末尾留白 | `0.30s` | `mastering.tail_pad_sec` | S6 |
+| 25 | 中文/英文总长告警比 | `1.35x` | `mastering.length_ratio_warn` | S6 |
+| 26 | 背景压低 | `-20.0 dB` | `mastering.bg_duck_db` | S6 |
+| 27 | 响度目标 | `-16 LUFS` / TP `-1.5 dBTP` / LRA `11` | `mastering.target_lufs` / `true_peak_db` / `loudness_range` | S6 |
+| 28 | 中文字幕单行上限 | `18` 字 | `mastering.subtitle_max_zh_chars_per_line` | S6 |
+| 29 | 心跳间隔 | `30s` | `pipeline.heartbeat_sec` | 全阶段 |
+| 30 | 声纹嵌入窗口 | `2.0s`（每 turn 1 个居中窗口） | `diarization.embed_window_sec` / `embed_windows_per_turn` | S2 |
+| 31 | 每类最少样本数 | `2`（不足则退化为单说话人） | 由 `diarization.num_speakers` 与样本数推导 | S2 |
+| 32 | 重试种子步长 | `+1/次` | `tts.seed` | S5 |

@@ -54,7 +54,6 @@ def make_ctx(cfg, db, glossary):
             channel_name="Test Channel",
             duration_sec=duration,
             has_video=False,
-            render_video=False,
             workspace_path=episode_id,
         )
         if db.get_episode(episode_id) is None:

@@ -49,7 +49,6 @@ def test_stage1_local_ingest_and_skip(make_ctx, tmp_path, video):
     assert (ctx.work / "audio_16k_mono.wav").exists()
     assert (ctx.work / "audio_44k_stereo.wav").exists()
     assert meta.has_video is video
-    assert meta.render_video is video
     assert stage.is_complete(ctx) is True
 
     # 二次运行：跳过（不重复下载/抽取）

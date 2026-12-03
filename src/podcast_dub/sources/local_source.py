@@ -37,12 +37,7 @@ class LocalSource(SourceAdapter):  # type: ignore[misc]
             )
         ][:latest]
 
-    def fetch(
-        self,
-        candidate: SourceCandidate,
-        output_dir: Path,
-        force_no_video: bool = False,
-    ) -> EpisodeMeta:
+    def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta:
         src = Path(candidate.source_uri)
         output_dir.mkdir(parents=True, exist_ok=True)
         media = output_dir / f"raw_media{src.suffix.lower()}"
@@ -50,7 +45,7 @@ class LocalSource(SourceAdapter):  # type: ignore[misc]
             shutil.copyfile(src, media)
 
         info = probe_media_streams(media)
-        has_video = bool(info["has_video"]) and not force_no_video
+        has_video = bool(info["has_video"])
         cover = None
         for name in ("cover.jpg", "cover.png", "cover.jpeg"):
             candidate_cover = src.parent / name
@@ -71,7 +66,6 @@ class LocalSource(SourceAdapter):  # type: ignore[misc]
             duration_sec=float(info["duration_sec"]),
             description_en=candidate.description_en,
             has_video=has_video,
-            render_video=has_video and self.cfg.mastering.render_video,
             raw_media_path=str(media),
             cover_path=str(cover) if cover else None,
         )

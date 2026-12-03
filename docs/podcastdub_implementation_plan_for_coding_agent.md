@@ -1,17 +1,18 @@
-# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.2.1
+# PodcastDub — 分阶段原子化实施计划 (PLAN) v0.3.0
 
 > **给实现模型（Coding Agent）的执行协议**：
-> 1. **严格按 Milestone 顺序执行（M0 → M9）**，禁止跳步，禁止一次性盲写全部文件。
+> 1. **严格按 Milestone 顺序执行（M0 → M10）**，禁止跳步，禁止一次性盲写全部文件。
 > 2. **每个 Milestone 完成后必须运行对应的“验收命令”**，全部通过后才允许进入下一个 Milestone。
-> 3. **遇到 API 疑问以 `SPEC.md`（v0.2.0）为准**，不得自行更改字段名、文件路径、Prompt 模板路径或数据库列名。
+> 3. **遇到 API 疑问以 `SPEC.md`（v0.3.0）为准**，不得自行更改字段名、文件路径、Prompt 模板路径或数据库列名。
 > 4. **Mock 与真实测试分离**：M0–M8 全部使用轻量本地合成音频 / Mock LLM / Mock TTS 跑通自动化单测；任何测试**不得下载模型**。
 > 5. **真机端到端冒烟（下载 ~5 GB 模型 + 真实 LLM/HF key）由用户执行**：交付方只保证 `uv run pytest -q` 全绿与 `uv run dub doctor` 通过，冒烟脚本以文件形式交付（`scripts/smoke_90s.sh`），交付方**不执行**它。
-> 6. **修订后的 SPEC v0.2.0 是唯一事实来源**：本 PLAN 中出现的任何常量、阈值、字段名，都必须在括号里标注来源章节号（如 `SPEC §11 #24`）。
+> 6. **修订后的 SPEC v0.3.0 是唯一事实来源**：本 PLAN 中出现的任何常量、阈值、字段名，都必须在括号里标注来源章节号（如 `SPEC §11 #24`）。
 
 ## 0. 修订记录
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.3.0 | 2026-12-02 | 与 SPEC v0.3.0（紧凑中文时间轴）对齐：M6 改为「中文独立时间轴 + 混音 + 字幕」，删除三级对齐/变速/视频封装验收项；M5 删除压缩重译；M1 改为恒取音轨；新增 **M10 时间轴改造（v0.3.0 增量交付）** 及其验收命令；M9 文档一致性校验命令同步。 |
 | 0.1.0 | 2026-11-28 | 初稿：M0–M8 里程碑与验收命令。 |
 | 0.2.1 | 2026-12-01 | 与 SPEC v0.2.1（实现校准）对齐：M0 增 `utils/hfmodels.py`、`.gitignore`、`README.md`；M2 明确 `diarization.engine` 双路径（pyannote / 声纹嵌入）与 2s 短窗 + 全局 KMeans；M2 判据新增“跨块标签对齐”与“块缓存续跑”；M8 增 `--section` 片段下载与 `retry --until` + 下游产物清理；新增「实施结果」一节回填真机实测数据。 |
 | 0.2.0 | 2026-12-01 | 与 SPEC v0.2.0 对齐：新增执行协议第 5/6 条；M0 增 `text_budget` 骨架与 `doctor --deep`；M1 增 `--no-video` 与重复 add 幂等；M2 拆为纯函数与分块聚类两步；M4 增字数额度闭环；M5 增 WAV 落盘断言、JSONL 续跑与 `probe-tts`；M6 增 `compute_alignment_plan` 契约与 ffmpeg 参数断言；M7 增 feed 字段断言；M8 增全链路 Mock；**新增 M9 文档一致性校验（本计划验收步骤）**。 |
@@ -52,7 +53,7 @@ uv run dub doctor
 ```
 * 通过标准：
   1. 建表、三项新列迁移（含旧库升级路径）、`source_uri` 冲突预检、CRUD 全部通过；
-  2. `doctor` 对缺 `ffmpeg` / 缺 `ass` 滤镜 / 缺环境变量 / 非法 `audio_only_video_fps` 各有用例，`--deep` 不参与单测；
+  2. `doctor` 对缺 `ffmpeg` / 缺滤镜 / 缺环境变量 / 非法 `min_turn_gap_sec > max_turn_gap_sec` 各有用例，`--deep` 不参与单测；
   3. `make_episode_id` 稳定性用例通过（同源两次调用相等）；
   4. 真机 `uv run dub doctor` 打印 10 项表格且无 `FAIL`。
 
@@ -61,7 +62,7 @@ uv run dub doctor
 ## Milestone 1：核心数据模型、三类输入源（含播客 RSS）与 Stage 1 素材拉取
 
 ### 目标
-落定全链路 Pydantic 模型、三大 Protocol 接口，实现 `LocalSource`、`PodcastRssSource`（`feedparser`）与自适应音视频格式的 `YtdlpSource`，并跑通 `s1_ingest`。
+落定全链路 Pydantic 模型、三大 Protocol 接口，实现 `LocalSource`、`PodcastRssSource`（`feedparser`）与**恒取音轨**的 `YtdlpSource`，并跑通 `s1_ingest`。
 
 ### 需要创建的文件
 1. `src/podcast_dub/models.py`（`SPEC §4.4` 全部 7 组模型，含 `EpisodeMeta.render_video`、`TranslatedTurn.qc_flags`、`TTSChunkResult` 观测字段、`AlignmentItem`/`AlignmentPlan`、`ProgressSnapshot`）
@@ -88,7 +89,7 @@ uv run pytest tests/test_sources.py tests/test_s1_ingest.py -v
   1. 离线 RSS XML fixture → `discover` 正确提取 `<enclosure>` 音频直链、封面、`rss_item_guid`、最新 N 条与关键词过滤；
   2. `YtdlpSource` 参数构建：默认包含回退格式串，`force_no_video=True` 时 `format` 等于 `ytdlp_format_audio_only`；
   3. 对仅含 ID3 封面的 MP3 判 `has_video=False`；
-  4. `ffmpeg` 现场生成 3 秒合成 MP4 与 3 秒合成 MP3，分别跑通 `Stage1Ingest`，验证 `meta.json` 与两份 WAV 产出、`render_video` 取值正确、二次运行自动跳过；
+  4. `ffmpeg` 现场生成 3 秒合成 MP4 与 3 秒合成 MP3，分别跑通 `Stage1Ingest`，验证 `meta.json` 与两份 WAV 产出、`has_video` 探测正确、二次运行自动跳过；
   5. 同源重复 `add` 幂等用例通过。
 
 ---
@@ -162,7 +163,6 @@ uv run pytest tests/test_ref_mining.py -v
 ### 需要创建的文件
 1. `prompts/pass1_profile.md`（**严格照抄 `SPEC §9.1`**，含 `original_chapters` 输入与空章节约束）
 2. `prompts/pass2_translate.md`（**严格照抄 `SPEC §9.2`**）
-3. `prompts/compress_turn.md`（**严格照抄 `SPEC §9.3`**）
 4. `src/podcast_dub/utils/text_norm.py`（缩写逐字母、去 Markdown/括号注释、**输出不得含换行**）
 5. `src/podcast_dub/utils/text_budget.py`（补全实现：`count_zh_budget`、`trim_to_budget`）
 6. `src/podcast_dub/engines/llm_client.py`（`response_format={"type":"json_object"}`、剥离 ```json 包裹、`tenacity` 重试）
@@ -193,7 +193,7 @@ uv run pytest tests/test_text_norm.py tests/test_text_budget.py tests/test_s4_tr
 ## Milestone 5：Stage 5 本地 Qwen3-TTS MLX 引擎与自动质检自愈
 
 ### 目标
-实现 `Qwen3MlxTTSEngine`、单句级断点续跑、质检门禁、按对齐计划触发的压缩重跑，以及 `dub probe-tts` 试听保险。
+实现 `Qwen3MlxTTSEngine`、单句级断点续跑、质检门禁与 `dub probe-tts` 试听保险（v0.3.0 起无压缩重译）。
 
 ### 需要创建的文件
 1. `src/podcast_dub/engines/qwen3_mlx_tts.py`（严禁 `voice`；`ref_text` 传字符串；显式 `lang_code=cfg.tts.lang_code`；严禁 `speed=`）
@@ -206,7 +206,7 @@ uv run pytest tests/test_text_norm.py tests/test_text_budget.py tests/test_s4_tr
 * 每次合成把 `result.real_time_factor`、`result.peak_memory_usage`、`result.token_count` 记入 `TTSChunkResult`（`rtf` / `peak_memory_mb` / `token_count`），阶段结束聚合 `rtf_avg` / `peak_mem_mb` 进 `stage_runs.metrics_json`。
 * 清单**双写**：`work/tts_manifest.jsonl` 每句追加 + `flush()`（恢复唯一真相来源，半行截断丢弃）；`work/tts_manifest.json` 每 25 条与阶段结束原子重建。
 * 质检判据全部来自 `tts.*`（空音 RMS / 有效语音 / 句内静音 / 时长偏离仅告警）。
-* 压缩触发条件唯一：`compute_alignment_plan` 判定 `needs_compress == True`（不设「超过 +40%」第二套标准）。
+* v0.3.0 删除压缩重译：紧凑时间轴下没有「时间窗」需要塞，`needs_compress` / `compressed_by_llm` / `prompts/compress_turn.md` 全部移除。
 * `split_guard == true` 时 `tts_text` 含换行/制表符直接抛错。
 * `probe-tts`：每位说话人取 `text_zh` 最长的 3 个 turn → `work/probe/<SPEAKER_ID>_<turn_id>.wav`；不写 JSONL、不做质检门禁。
 
@@ -218,46 +218,44 @@ uv run pytest tests/test_s5_tts_qc.py -v
   1. Mock 引擎返回已知长度/采样率的多段 `audio` → 断言 `soundfile.read` 得到的采样率等于 Mock 的 `sample_rate`、总时长等于各段之和（拼接顺序断言）；
   2. 断言调用 Mock 时收到的 kwargs 含 `lang_code` 且**不含** `speed`；
   3. 正常通过 / 换 seed 重试 / 质检三振标 `failed` 三条用例；
-  4. 对齐计划判定 `needs_compress` 时调用压缩 Prompt 并重跑一次，`compressed_by_llm=True`；
+  4. 时长偏离超 `duration_deviation_tolerance` 时换 seed 重合成一次（`qc_status="regen"`）；
   5. JSONL 中断恢复：写到第 7 行后模拟中断 + 半行截断，重跑只合成剩余 `turn_id`（Mock 计数断言）；`tts_manifest.json` 在第 25 条与结束时出现；
   6. `probe-tts` 的 Mock 用例通过且不污染 `tts_manifest.jsonl`。
 
 ---
 
-## Milestone 6：Stage 6 三级时间轴对齐、播客混音与双语字幕封装（含封面兜底视频）
+## Milestone 6：Stage 6 中文独立时间轴、播客混音与双语字幕（v0.3.0 重写）
 
 ### 目标
-完成静音借用 + `0.90x–1.25x` 保音调变速 + 全局 drift 校正、背景回混、`-16 LUFS` 两遍响度标准化、ID3 章节、三份 SRT + 一份 ASS，以及分支 A/B 视频封装。
+按 `SPEC` Stage 6 实现「中文独立时间轴」：中文按自身语速紧凑拼接，句间只保留原英文真实停顿（夹在 `[min_turn_gap_sec, max_turn_gap_sec]`），并完成背景回混、`-16 LUFS` 两遍响度标准化、ID3 章节、三份 SRT + 一份 ASS。**不产出任何视频。**
 
 ### 需要创建的文件
-1. `src/podcast_dub/utils/subtitles.py`（`build_bilingual_srt`、`build_mono_srt`、`build_ass`）
-2. `src/podcast_dub/stages/s6_mastering.py`（纯函数 `compute_alignment_plan(turns, actual_durations, cfg) -> AlignmentPlan`，与 ffmpeg 命令构建分离，便于断言参数）
-3. `tests/test_time_align.py`（`compute_alignment_plan` 契约 + ffmpeg 参数断言，用 `-f null` 干跑，不产出真实视频）
+1. `src/podcast_dub/utils/subtitles.py`（`build_srt`、`build_ass`）
+2. `src/podcast_dub/utils/timeline.py`（`remap_chapters`、`remap_turn_starts`、`strip_llm_timestamps`，纯函数）
+3. `src/podcast_dub/stages/s6_mastering.py`（纯函数 `compute_alignment_plan(turns, actual_durations, cfg) -> AlignmentPlan`，与 ffmpeg 分离）
+4. `tests/test_time_align.py`、`tests/test_timeline.py`
 
 ### 关键实现注意点
 * `compute_alignment_plan` 必须纯函数：无 IO、无 ffmpeg、无模型。
-* 三级对齐逻辑严格按 `SPEC` Stage 6 6.1 伪代码：`place_start = max(turn.start, prev_end + turn_gap_sec)`；`avail = turn.end - place_start`；不足时先借静音 `≤ max_silence_borrow_sec`，再变速，`speed_raw > max_speed_ratio` 时置 `needs_compress=True` 且速度钳到 `max_speed_ratio`；窗口宽松时 `speed = max(d/avail, min_speed_ratio)`；全局 `g = 1.0` 或 `min(prev_end/last_end, drift_global_speed_cap)`，应用后 `speed = clamp(speed*g, min_speed_ratio, drift_global_speed_cap)`。
-* 混音：`separation.enabled` 为假时**不混背景**（F11）；响度必须两遍 `loudnorm`（先 measure 再 `linear=true` 应用）。
-* 字幕：`dist/subtitles_bilingual.srt`（两行式）、`dist/subtitles_zh.srt`、`dist/subtitles_en.srt`、`work/subtitles_bilingual.ass`（`PingFang SC`，中文行 ≤ `subtitle_max_zh_chars_per_line` 折行）。
-* 分支 A：音轨 `-c:a aac -b:a 192k`（**禁止** `-c:a copy`）；视频更长加 `-t <audio_dur>` 并 WARN，视频更短加 `tpad=stop_mode=clone:stop_duration=<diff>`；滤镜串为 `ass=<...>,format=yuv420p`。
-* 分支 B：`-loop 1 -framerate <audio_only_video_fps>`（默认 `5`，**禁止** `1`）+ `-r 5` + `-c:a aac -b:a 192k` + `-t <audio_dur> -shortest`；底图有封面走 `scale=...,pad=...color=<cover_canvas_color>`，无封面走 `color=c=<cover_canvas_color>:s=1920x1080:d=1`。
-* `meta.render_video == False` 时整体跳过视频封装（仍产出 MP3 / SRT / MD）。
-* `|drift| > drift_warn_sec` 记 WARN，`drift_sec` 进 metrics。
+* 算法严格按 `SPEC` Stage 6 6.1 伪代码：`cursor` 单调累加；`place_start_i = cursor`、`place_end_i = place_start_i + d_i`；`cursor = place_end_i + clamp(turn[i+1].start - turn[i].end, min_turn_gap_sec, max_turn_gap_sec)`；`total_duration = place_end_last + tail_pad_sec`；`length_ratio = total_duration / english_span`。
+* **禁止**出现 `max(turn.start, prev_end + ...)` 这种「把中文钉回英文起点」的写法——正是它把中文比英文短的部分变成了句间静音（实测静音占比 38%）。
+* 配音轨拼装：按 `place_start` 直接写入 `work/tts/<turn_id>.wav`，**无 time-stretch 步骤**。
+* 混音：`separation.enabled` 为假时**不混背景**（F11）；响度必须两遍 `loudnorm`（先 measure，再用 `measured_*` + `linear=true` 应用）。
+* `work/timeline.json`：`{total_duration, english_span_sec, length_ratio, chapters[], turns{turn_id: place_start}}`；ID3 `CHAP/CTOC` 与 S7 的 transcript/shownotes 都用它。
+* 字幕：`dist/subtitles_bilingual.srt`（两行式）+ `dist/subtitles_zh.srt` + `dist/subtitles_en.srt` + `dist/subtitles_bilingual.ass`；中文行均分折行、英文行 ≤ `subtitle_max_en_chars_per_line`。
+* `length_ratio > length_ratio_warn` 记 WARN（只观测，不介入）。
 
 ### 验收命令与通过标准
 ```bash
-uv run pytest tests/test_time_align.py -v
+uv run pytest tests/test_time_align.py tests/test_timeline.py -v
 ```
-* 通过标准（`compute_alignment_plan` 六个边界用例全过）：
-  1. 音频正好填满窗口 → `speed_ratio == 1.0`、`borrowed_sec == 0`；
-  2. 略超窗口 → 借静音后 `speed_ratio == 1.0` 且 `0 < borrowed_sec <= 0.40`；
-  3. 需变速至恰好 `1.25` → `needs_compress == False`、`speed_ratio == 1.25`；
-  4. 需要 > `1.25` → `needs_compress == True`、`speed_ratio == 1.25`；
-  5. 音频比窗口短 → `speed_ratio >= 0.90` 且 `place_start` 单调、`turn_gap_sec` 满足；
-  6. 累计漂移超 `drift_warn_sec` → `global_speed_ratio` 落在 `(1.0, 1.05]`、所有 `speed_ratio <= 1.25`；
-* 另需断言：
-  7. 分支 A/B 的 ffmpeg argv 包含 `-c:a aac`、`-b:a 192k`、`format=yuv420p`，分支 B 含 `-framerate 5` 且**不含** `-framerate 1`；
-  8. 用 `-f null -` 干跑两种分支命令，退出码为 0（不产出真实视频文件）。
+通过标准：
+1. 英文句 10s、中文 5s → 下一句 `place_start == 5 + min_turn_gap_sec`（**不是** 10），即不再补静音；
+2. 原英文间隔 0.6s → 保留 0.6s；间隔 3.6s → 压到 `max_turn_gap_sec`；间隔 0 → 抬到 `min_turn_gap_sec`；
+3. 多句回归：语音占比 > 95%（旧实现同条件下只有 62%）；
+4. `remap_chapters` 严格单调、全部落在 `[0, total_duration]`；
+5. `strip_llm_timestamps` 删掉 LLM 自造时间戳但保留正文；
+6. `dist/` 内**不存在** `episode_zh.mp4`。
 
 ---
 
@@ -320,7 +318,7 @@ uv run pytest tests/test_rss_builder.py -v
 1. 自动化测试全绿：`uv run pytest -q`
 2. CLI 自检：`uv run dub doctor && uv run dub --help`
 3. 全链路 Mock 集成测试通过：`uv run pytest tests/test_pipeline_mock.py -v`
-   * 通过标准：`dist/episode_zh.mp3`、三份 SRT、`transcript.md`、`shownotes.md` 均存在；`episode_zh.mp4` 在 `render_video=True` 用例中存在且在 `render_video=False` 用例中不存在；`tts_manifest.jsonl` 行数 == turn 数；`stage_runs` 中 s1–s7 均为 `completed`。
+   * 通过标准：`dist/episode_zh.mp3`、三份 SRT、`subtitles_bilingual.ass`、`transcript.md`、`shownotes.md` 均存在且**无 mp4**；`work/timeline.json` 存在；存在且在 `render_video=False` 用例中不存在；`tts_manifest.jsonl` 行数 == turn 数；`stage_runs` 中 s1–s7 均为 `completed`。
 4. **不执行**真机冒烟；仅确认 `scripts/smoke_90s.sh` 存在且 `bash -n` 语法检查通过。
 
 ---
@@ -328,7 +326,7 @@ uv run pytest tests/test_rss_builder.py -v
 ## Milestone 9：文档一致性校验（只读，本计划的验收步骤）
 
 ### 目标
-确认 SPEC v0.2.0 与 PLAN v0.2.0 之间没有孤儿键名、路径、模型 ID 或 CLI 子命令；这是**修订完成**的判定依据，不产出代码。
+确认 SPEC v0.3.0 与 PLAN v0.3.0 之间没有孤儿键名、路径、模型 ID 或 CLI 子命令；这是**修订完成**的判定依据，不产出代码。
 
 ### 执行命令
 ```bash
@@ -338,18 +336,52 @@ rg -o 'dub [a-z-]+' docs/*.md | sort -u
 rg -o '"?(render_video|publish_status|diarize_device|has_video|rss_item_guid)"?' docs/*.md
 rg -o 'prompts/[a-z0-9_]+\.md' docs/*.md | sort -u
 rg -n 'mlx-audio>=|pyannote.audio>=|demucs>=|feedparser>=' docs/*.md
-rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
+rg -n 'min_turn_gap_sec|max_turn_gap_sec|tail_pad_sec|length_ratio|lang_code' docs/*.md
 ```
 
 ### 通过标准
 1. 模型 ID 集合在两份文档中一致：`mlx-community/whisper-large-v3-turbo`、`mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16`、`mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16`；`pyannote/speaker-diarization-3.1`、`pyannote/wespeaker-voxceleb-resnet34-LM` 不得出现拼写漂移。
 2. `dub <subcommand>` 集合只含：`doctor`、`add`、`list`、`run`、`status`、`probe-tts`、`retry`、`publish`、`rm`、`clean-work`。
 3. 五个关键列名 `render_video` / `publish_status` / `diarize_device` / `has_video` / `rss_item_guid` 在两份文档中语义一致（不出现 `hasVideo`、`publishStatus` 等变体）。
-4. `prompts/` 只出现三个模板文件：`pass1_profile.md`、`pass2_translate.md`、`compress_turn.md`。
+4. `prompts/` 只出现两个可读取的模板文件：`pass1_profile.md`、`pass2_translate.md`（`compress_turn.md` 只允许出现在「已删除」说明里）。
 5. 依赖下限两处一致：`mlx-audio>=0.3.0`、`pyannote.audio>=3.3.0`、`demucs>=4.0.1`、`feedparser>=6.0.11`。
-6. 三个关键键名 `audio_only_video_fps`、`video_audio_codec`、`lang_code` 在两份文档中均出现且取值一致（`5` / `"aac"` / `"Chinese"`）。
+6. 关键键名在两份文档中均出现且取值一致：`min_turn_gap_sec` 0.20、`max_turn_gap_sec` 1.50、`tail_pad_sec` 0.30、`length_ratio_warn` 1.35、`lang_code` "Chinese"。
+   同时**不得**再出现已删除键：`turn_gap_sec`、`max_silence_borrow_sec`、`min_speed_ratio`、`max_speed_ratio`、`drift_warn_sec`、`drift_global_speed_cap`、`render_video`（仅允许出现在「遗留列」说明与修订记录中）、`audio_only_video_fps`、`video_codec`、`video_bitrate`、`video_audio_codec`、`video_audio_bitrate`、`audio_only_video_resolution`、`cover_canvas_color`。
 7. 旧写法**不得作为推荐写法出现**（以「禁止 …」条款出现是允许且必需的）：`mlx-audio>=0.2.0`、`-c:a copy`、`-framerate 1`、`python -m demucs`、`max_zh_chars`（Prompt 文案除外，代码侧一律 `count_zh_budget` 校验）。
 8. 两份文档不存在「待定 / TBD / 建议后续确认」式未决措辞。
+
+---
+
+## Milestone 10：时间轴改造（v0.3.0 增量交付）
+
+### 目标
+把 Stage 6 从「锚定英文起点 + 补静音/变速」改为「中文独立时间轴」，并删除视频链路与压缩重译；同步刷新 SPEC/PLAN/README 与冒烟脚本。
+
+### 改动文件
+1. `src/podcast_dub/models.py`：`AlignmentItem{place_start, place_end}`、`AlignmentPlan{total_duration, english_span_sec, length_ratio}`；删 `render_video`、`compressed_by_llm`。
+2. `src/podcast_dub/config.py` + `config/settings.yaml`：mastering 删 14 个键、增 4 个键（`min_turn_gap_sec`/`max_turn_gap_sec`/`tail_pad_sec`/`length_ratio_warn`）；`ingest` 只留 `ytdlp_format`（恒音轨）。
+3. `src/podcast_dub/utils/timeline.py`（新）+ `utils/media.py`（删 `time_stretch`、`build_static_cover_canvas`）。
+4. `src/podcast_dub/stages/s6_mastering.py`（重写时间轴/混音、删视频）、`stages/s5_tts.py`（删压缩）、`stages/s7_archive_pub.py`（时间戳取 `work/timeline.json`）。
+5. `src/podcast_dub/stages/s1_ingest.py`、`sources/*`、`interfaces/source.py`、`pipeline.py`、`cli.py`、`db.py`、`doctor.py`：删 `force_no_video`/`render_video`/`--no-video`，metrics 键 `drift_sec` → `length_ratio`。
+6. `prompts/pass1_profile.md`（禁止输出时间戳）、删除 `prompts/compress_turn.md`。
+7. `tests/*`：重写 `test_time_align.py`、新增 `test_timeline.py`、更新 s1/s5/sources/pipeline/doctor/db 用例。
+8. `scripts/smoke_90s.sh`：检查无 mp4，并断言语音占比 ≥ 0.90、句间静音 ≤ `max_turn_gap_sec`。
+
+### 验收命令
+```bash
+uv run pytest -q
+uv run dub doctor
+uv run dub retry <某个已完成单集的 episode_id> --from s6 --until s7
+bash scripts/smoke_90s.sh --url "<英文访谈链接>" --section 14-254
+```
+
+### 通过标准
+1. `uv run pytest -q` 全绿（≥86 用例）。
+2. `dub doctor` 无 FAIL。
+3. 复用 TTS 缓存重跑 S6/S7：`dist/episode_zh.mp3` 时长显著缩短（同素材 175.5s → ≤120s）、`work/timeline.json` 的 `length_ratio` 落在 0.5–0.8、SRT 最大句间静音 ≤ `max_turn_gap_sec + 0.05`、`dist/` 内无 `episode_zh.mp4`。
+4. 新片段全链路：`scripts/smoke_90s.sh` 退出码 0，其内置自检打印「时间轴自检：PASS」。
+5. `dist/shownotes.md` 的 `## 章节` 时间全部 ≤ 音频总长，且不再出现 LLM 自造的长段时间戳。
+6. `rg -n 'compress_turn|needs_compress|render_video=True|--no-video' src/ prompts/ scripts/` 无命中。
 
 ---
 
@@ -371,7 +403,7 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 
 ---
 
-## 实施结果（v0.2.1 回填，实测数据）
+## 实施结果（v0.2.1 回填，实测数据；v0.3.0 变更见下节 M10）
 
 > 本节记录真机实现与验收的实际结果，作为计划执行完毕的凭证。环境：Apple M3 Pro / 18GB / macOS，Python 3.12（`uv` 管理）。
 
@@ -394,7 +426,7 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 | S3 参考音 | <1s | 两说话人各得参考音（13.1s / 5.1s） |
 | S4 翻译 | 17.8s | Pass1 建档 + Pass2 批翻译，7 turn / 283 字，无 `trimmed` |
 | S5 TTS | 878s（首次含 4.2GB 模型下载；纯合成 ~47s） | RTF 0.05–0.24，7 句全 `pass`，24kHz |
-| S6 mastering | 12.0s | mp3 57.6s / **-16.41 LUFS**（目标 -16）；mp4 1920×1080 硬字幕；`-c:a aac` |
+| S6 mastering | 12.0s | mp3 57.6s / **-16.41 LUFS**（目标 -16）；~~mp4 1920×1080 硬字幕~~（v0.3.0 起不再产出） |
 | S7 归档 | <1s | transcript/shownotes + （publisher 关闭时）本地发布 |
 
 ### 产物验收（120s 片段，真实素材）
@@ -402,11 +434,24 @@ rg -n 'audio_only_video_fps|video_audio_codec|lang_code' docs/*.md
 | 项目 | 实测 |
 | :--- | :--- |
 | `dist/episode_zh.mp3` | 116.14s，**-16.28 LUFS**（目标 -16），ID3 标题/封面/6–10 章节齐全 |
-| `dist/episode_zh.mp4` | 116.14s，1920×1080，硬烧双语字幕（中文均分两行 + 英文两行，无压字） |
+| ~~`dist/episode_zh.mp4`~~ | v0.2.1 时 116.14s / 1920×1080 硬字幕；**v0.3.0 起不再产出 MP4**（紧凑时间轴与原视频无法同步） |
 | 三份 SRT | `subtitles_bilingual.srt` / `subtitles_zh.srt` / `subtitles_en.srt` |
 | 声色区分（客观证据） | 各 turn 基频中位数：`SPEAKER_00 ≈ 141 Hz`（男声），`SPEAKER_01 ≈ 204 Hz`（女声）→ 两路克隆音色确实不同 |
 | 说话人角色 | Pass1 自动识别为「主持人 Fred / 嘉宾 Will DePue」 |
-| 压缩自愈 | 14 句中 3 句被对齐预演判定需要压缩，走 `compress_turn` 重跑并标记 `compressed` |
+| ~~压缩自愈~~ | v0.2.1 有（14 句中 3 句走 `compress_turn`）；**v0.3.0 起删除该机制** |
+
+### v0.3.0 时间轴改造实测（同一 180s 片段，复用 TTS 缓存）
+
+| 指标 | v0.2.1（锚定英文轴） | v0.3.0（中文独立轴） |
+| :--- | :--- | :--- |
+| `episode_zh.mp3` 时长 | 175.5s | **117.8s** |
+| 语音占比 | 62.3%（静音 38%） | **92.3%** |
+| 最大句间静音 | 8.34s | **1.50s**（= `max_turn_gap_sec`） |
+| 最小句间静音 | 0.08s | 0.20s（= `min_turn_gap_sec`） |
+| 逐句变速 | 0.90–1.25x | 无（恒 1.0） |
+| MP4 | 有（1920×1080 硬字幕） | 无 |
+| 响度 | -16.26 LUFS | -16.26 LUFS（不变） |
+| 章节时间 | 英文轴（最长到 180s，超出音频总长） | 0/9.7/26.6/46.4/68.9/95.4s，末章收在 117.7s |
 
 ### 实现期发现并修正的真实问题（已回写 SPEC 0.2.1）
 

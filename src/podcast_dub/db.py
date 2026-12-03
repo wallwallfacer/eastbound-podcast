@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     channel_name TEXT,
     duration_sec REAL,
     has_video INTEGER NOT NULL DEFAULT 1,
-    render_video INTEGER NOT NULL DEFAULT 1,
+    render_video INTEGER NOT NULL DEFAULT 0,  -- v0.3.0 起遗留列，恒 0（不再产出 MP4）
     diarize_device TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
     current_stage TEXT DEFAULT 'none',
@@ -54,14 +54,14 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
 # v0.1 -> v0.2 增量列（幂等迁移）
 MIGRATIONS: dict[str, dict[str, str]] = {
     "episodes": {
-        "render_video": "INTEGER NOT NULL DEFAULT 1",
+        "render_video": "INTEGER NOT NULL DEFAULT 0",
         "diarize_device": "TEXT",
         "publish_status": "TEXT NOT NULL DEFAULT 'none'",
     },
     "stage_runs": {},
 }
 
-METRIC_KEYS = ("elapsed_sec", "retries", "turns", "words", "rtf_avg", "peak_mem_mb", "device", "drift_sec")
+METRIC_KEYS = ("elapsed_sec", "retries", "turns", "words", "rtf_avg", "peak_mem_mb", "device", "length_ratio")
 
 
 class Database:
@@ -136,7 +136,7 @@ class Database:
                     meta.channel_name,
                     meta.duration_sec,
                     int(meta.has_video),
-                    int(meta.render_video),
+                    0,  # render_video 遗留列，v0.3.0 起恒 0
                     "pending",
                     "none",
                     workspace_path,

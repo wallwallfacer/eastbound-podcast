@@ -51,16 +51,6 @@ class MockEngine:
         self.unloaded = True
 
 
-class FakeLLM:
-    def __init__(self, responses=None):
-        self.responses = list(responses or [])
-
-    def chat_json(self, system, user):
-        if self.responses:
-            return self.responses.pop(0)
-        return {"text_zh": "短句版本"}
-
-
 def make_env(ctx, texts=("第一句话内容", "第二句话内容"), duration=4.0):
     turns = []
     for i, text in enumerate(texts):
@@ -163,7 +153,6 @@ def test_stage5_synthesizes_and_resumes(make_ctx, monkeypatch):
     ctx = make_ctx()
     make_env(ctx)
     engine = MockEngine()
-    monkeypatch.setattr("podcast_dub.stages.s5_tts.LLMClient", lambda cfg: FakeLLM())
 
     metrics = TTSStage(engine=engine).run(ctx)
     assert metrics["turns"] == 2
@@ -185,7 +174,6 @@ def test_stage5_jsonl_partial_line_and_skip(make_ctx, monkeypatch):
     ctx = make_ctx()
     make_env(ctx)
     engine = MockEngine()
-    monkeypatch.setattr("podcast_dub.stages.s5_tts.LLMClient", lambda cfg: FakeLLM())
     TTSStage(engine=engine).run(ctx)
 
     jsonl = ctx.work / "tts_manifest.jsonl"
@@ -194,22 +182,6 @@ def test_stage5_jsonl_partial_line_and_skip(make_ctx, monkeypatch):
         fh.write('{"turn_id": 99, "speaker": "SPEAKER_00", "wav_path": "/nope"')
     done = read_manifest_jsonl(jsonl)
     assert set(done) == {0, 1}
-
-
-def test_stage5_compress_path(make_ctx, monkeypatch):
-    ctx = make_ctx()
-    # 目标时长极小 -> 对齐预演判定 needs_compress -> 触发压缩重跑
-    doc = make_env(ctx, texts=("这是一句明显太长会超出时间窗需要压缩的中文译文",), duration=1.0)
-    engine = MockEngine(seconds_per_char=0.5)
-    monkeypatch.setattr("podcast_dub.stages.s5_tts.LLMClient", lambda cfg: FakeLLM())
-    metrics = TTSStage(engine=engine).run(ctx)
-    manifest = json.loads((ctx.work / "tts_manifest.json").read_text())
-    item = manifest["items"][0]
-    assert item["compressed_by_llm"] is True
-    assert item["qc_status"] == "compressed"
-    assert metrics["retries"] >= 1
-    updated = TranslatedDocument.model_validate(json.loads((ctx.work / "translated_zh.json").read_text()))
-    assert updated.turns[0].text_zh == "短句版本"
 
 
 def test_probe_tts_does_not_touch_manifest(make_ctx):

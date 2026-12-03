@@ -50,17 +50,50 @@ fi
 echo "== 3/5 status =="
 uv run dub status "$EPISODE_ID"
 
-echo "== 4/5 产物 =="
+echo "== 4/5 产物与时间轴自检 =="
 EPISODE_DIR="$(uv run dub list --json | python3 -c "import json,sys; print([r['workspace_path'] for r in json.load(sys.stdin) if r['episode_id']=='$EPISODE_ID'][0])")"
 ls -lh "workspace/$EPISODE_DIR/dist"
+[ -f "workspace/$EPISODE_DIR/dist/episode_zh.mp4" ] && { echo "FAIL: v0.3.0 不应再产出 MP4" >&2; exit 1; }
+uv run python - "$EPISODE_DIR" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+ep = Path("workspace") / sys.argv[1]
+tl = json.loads((ep / "work" / "timeline.json").read_text())
+turns = sorted(tl["turns"].items(), key=lambda kv: kv[1])
+
+# 每条时长来自 tts_manifest
+man = json.loads((ep / "work" / "tts_manifest.json").read_text())
+durs = {str(i["turn_id"]): i["actual_duration"] for i in man["items"]}
+speech = sum(durs.get(tid, 0.0) for tid, _ in turns)
+total = tl["total_duration"]
+ratio = speech / total if total else 0.0
+
+gaps = []
+for i in range(len(turns) - 1):
+    tid_a, start_a = turns[i]
+    _, start_b = turns[i + 1]
+    gaps.append(start_b - (start_a + durs.get(tid_a, 0.0)))
+
+print(f"语音 {speech:.1f}s / 总长 {total:.1f}s = {ratio:.1%}；原英文轴 {tl['english_span_sec']:.1f}s；比例 {tl['length_ratio']:.2f}")
+print(f"句间静音：max={max(gaps or [0]):.2f}s min={min(gaps or [0]):.2f}s 共 {len(gaps)} 段")
+
+import yaml
+
+cfg = yaml.safe_load(Path("config/settings.yaml").read_text())
+max_gap = float(cfg["mastering"]["max_turn_gap_sec"])
+ok = ratio >= 0.90 and (not gaps or max(gaps) <= max_gap + 0.05)
+print("时间轴自检：" + ("PASS" if ok else "FAIL"))
+sys.exit(0 if ok else 1)
+PYEOF
 
 echo "== 5/5 人工验收 =="
 cat <<'EOF'
 请检查：
   1. dist/episode_zh.mp3 中主持人与嘉宾声色与原始英文一致，且两人可区分；
   2. 中英混读自然（LLM / PMF / Agent / Scaling Law 等保持英文）；
-  3. dist/episode_zh.mp4 字幕与语音同步（静态封面分支帧率 5fps）；
+  3. **句间没有明显长停顿**（中文比英文短是正常的，不应补静音）；
   4. dist/subtitles_bilingual.srt / subtitles_zh.srt / subtitles_en.srt 齐全；
-  5. dist/transcript.md 与 dist/shownotes.md 内容完整；
+  5. dist/transcript.md 与 dist/shownotes.md 内容完整，且章节时间不超过音频总长；
   6. publisher.enabled=true 时把 feed.xml 丢给 Podcast Validator 校验。
 EOF

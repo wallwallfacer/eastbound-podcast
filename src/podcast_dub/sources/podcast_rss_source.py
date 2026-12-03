@@ -119,12 +119,7 @@ class PodcastRssSource(SourceAdapter):  # type: ignore[misc]
         return out
 
     # -- 下载 -----------------------------------------------------------
-    def fetch(
-        self,
-        candidate: SourceCandidate,
-        output_dir: Path,
-        force_no_video: bool = False,
-    ) -> EpisodeMeta:
+    def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta:
         output_dir.mkdir(parents=True, exist_ok=True)
         url = candidate.source_uri
         ext = Path(urlparse(url).path).suffix.lower() or ".mp3"
@@ -163,7 +158,6 @@ class PodcastRssSource(SourceAdapter):  # type: ignore[misc]
             description_en=candidate.description_en,
             # 纯音频播客恒无视频轨（SPEC §5.2）
             has_video=False,
-            render_video=False,
             raw_media_path=str(media),
             cover_path=str(cover) if cover else None,
         )

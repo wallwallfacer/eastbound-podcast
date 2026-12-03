@@ -2,7 +2,7 @@
 
 英文长访谈（1–3 小时，视频或纯音频播客）全自动中文译制流水线，跑在 Apple Silicon Mac 上：
 本地开源模型做分离 / 转写 / 说话人分离 / 零样本跨语种克隆配音，LLM 做两阶段翻译与控字数，
-最后合成音画对齐的 MP3 + MP4 + 三份字幕 + Markdown + 标准播客 `feed.xml`。
+最后产出**按中文自然节奏紧凑拼接**的 MP3 + 三份字幕 + ASS + Markdown + 标准播客 `feed.xml`。
 
 - 规格（单一事实来源）：[`docs/podcastdub_technical_product_specification.md`](docs/podcastdub_technical_product_specification.md)
 - 实施计划：[`docs/podcastdub_implementation_plan_for_coding_agent.md`](docs/podcastdub_implementation_plan_for_coding_agent.md)
@@ -44,9 +44,9 @@ uv run dub run --id <episode_id> --section 14-74 --no-caffeinate
 ```text
 dist/
 ├── episode_zh.mp3            # 中文配音（ID3 封面 + 章节）
-├── episode_zh.mp4            # 替换音轨 + 烧录双语硬字幕（render_video=false 时跳过）
 ├── subtitles_bilingual.srt   # 双语两行式
 ├── subtitles_zh.srt / subtitles_en.srt
+├── subtitles_bilingual.ass   # 双语样式字幕（播放器可直接加载）
 ├── transcript.md             # Obsidian Frontmatter + 逐 turn 中英对照
 └── shownotes.md
 ```
@@ -56,9 +56,9 @@ dist/
 | 命令 | 说明 |
 | :--- | :--- |
 | `dub doctor [--deep]` | 环境自检（ffmpeg 滤镜/编码、库导入、环境变量、磁盘、配置合法性） |
-| `dub add <uri> [--latest N] [--match kw] [--no-video] [--force] [--section a-b] [--json]` | 发现并入库，**返回 `episode_id`**（`--json` 便于脚本接力；重复时返回既有 id） |
+| `dub add <uri> [--latest N] [--match kw] [--force] [--section a-b] [--json]` | 发现并入库，**返回 `episode_id`**（`--json` 便于脚本接力；重复时返回既有 id） |
 | `dub list [--status pending\|running\|completed\|failed] [--json]` | 任务表（窄终端自动切紧凑视图，id 始终完整） |
-| `dub run [--id] [--until sN] [--jobs 1] [--no-video] [--section a-b] [--no-caffeinate]` | 执行流水线（30s 心跳写 `work/progress.json`） |
+| `dub run [--id] [--until sN] [--jobs 1] [--section a-b] [--no-caffeinate]` | 执行流水线（30s 心跳写 `work/progress.json`） |
 | `dub status <id>` | 心跳 + 各阶段 metrics |
 | `dub probe-tts --id <id>` | 每位说话人 3 句试听样音（全量 TTS 前的保险） |
 | `dub retry <id> --from sN [--until sM]` | 清理下游产物并从 sN 重跑 |
@@ -74,9 +74,27 @@ dist/
 | S2 asr+diarize | Demucs 分离 + Whisper 转写 + 说话人分离 | Demucs 子进程（MPS→CPU 回退）；pyannote 声纹嵌入（2s 短窗）+ 全局 KMeans |
 | S3 ref mining | 每人 10–15s 黄金参考音 | 打分式挑选 + 三级兜底（`ref_fallback`） |
 | S4 translate | 两阶段翻译 + 字数预算闭环 | Pass1 建档 / Pass2 批翻译 / 超限反馈重试 / 从句裁剪 |
-| S5 tts | Qwen3-TTS 克隆合成 + 质检自愈 | 显式 `lang_code`、禁 `speed`、JSONL 断点续跑、按对齐计划触发压缩 |
-| S6 mastering | 三级对齐 + 混音 + 字幕 + 视频 | 静音借用 0.40s / 变速 0.90–1.25 / 全局 drift 校正 / 两遍 loudnorm |
+| S5 tts | Qwen3-TTS 克隆合成 + 质检自愈 | 显式 `lang_code`、禁 `speed`、JSONL 断点续跑、时长偏离换 seed 重合成 |
+| S6 mastering | 中文独立时间轴 + 混音 + 字幕 | 句间只留原英文停顿（0.20–1.50s）/ 不变速 / 两遍 loudnorm / 章节重映射 |
 | S7 archive+pub | Markdown 归档 + S3/R2 + feed.xml | 幂等上传（etag+size）、`email.utils` pubDate |
+
+## 时间轴：中文按自己的语速走
+
+英文句 10s、中文只要 5s 时，**不会**再补 5s 静音（那是 v0.2.1 的行为，实测静音占 38%）。现在的规则：
+
+```
+旧：中文钉在英文起点上，差额全变成静音
+EN  ┃句1████████┃          ┃句2██████████┃
+ZH  ┃███┃------ 8.3s 死静音 ------┃████┃
+
+新：紧凑拼接，句间只保留原英文真实停顿（夹在 0.20–1.50s）
+EN  ┃句1████████┃ ␣0.6s ┃句2██████████┃
+ZH  ┃███┃ ␣0.6s ┃████┃ ␣0.2s ┃██████┃
+```
+
+同一 180s 片段：音频 175.5s → **117.8s**，语音占比 62% → **92%**，最大句间静音 8.34s → **1.50s**。
+
+> 因此**不再产出 MP4**：紧凑时间轴与原视频时长必然不同，音画无法对齐。视频交付留给 Phase 2 的逐句分段时间重定时方案。
 
 ## 实测性能（M3 Pro / 18GB，真实素材）
 
@@ -86,24 +104,23 @@ dist/
 | S2 分离+转写+分离 | 23s | 45s |
 | S4 翻译 | 18s | 35s |
 | S5 TTS | 7 句 / 47s 纯合成 | 14 句 / **667s** |
-| S6 混音+字幕+视频 | 12s | 21s |
+| S6 混音+字幕 | 12s | 21s |
 
 > ⚠️ **S5 是当前瓶颈**：`mlx-audio` 的 Qwen3-TTS 每次 `generate()` 约 25–40s（模型自报 RTF 0.05–0.24，开销在库内部）。
 > 1 小时单集大约需要 2.5–4 小时。Phase 2 优化方向：长度分桶批处理、`stream=True` 固定上下文、换 0.6B 模型、先出字幕稿再夜间跑 TTS。
 
 ## 依赖与环境注意
 
-- `ffmpeg` 必须带 `ass` 滤镜与 `h264_videotoolbox`（`doctor` 会校验）。若系统 ffmpeg 是精简构建，
-  程序会自动使用 `imageio-ffmpeg` 提供的静态构建（含 libass）。
+- `ffmpeg` 需要带 `loudnorm` 与 `h264_videotoolbox`（`doctor` 会校验）。若系统 ffmpeg 是精简构建，
+  程序会自动使用 `imageio-ffmpeg` 提供的静态构建。
 - `pyannote.audio 3.x` 需要 `torchaudio < 2.9`（`AudioMetaData` 在 2.9 被移除），依赖已钉住。
 - 没有 `HF_TOKEN` 时，官方 pyannote 说话人管线不可用，程序自动使用**声纹嵌入**路径
   （`pyannote/wespeaker-voxceleb-resnet34-LM` + 全局聚类），配置项 `diarization.engine`。
-- `rubberband` CLI 缺失时变速自动降级为 `ffmpeg atempo`（保音调）。
 
 ## 测试
 
 ```bash
-uv run pytest -q            # 71+ 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
+uv run pytest -q            # 86 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
 ```
 
 真机端到端冒烟（需要下载模型与真实 key）由用户执行：`bash scripts/smoke_90s.sh --url <链接> --section 14-74`。

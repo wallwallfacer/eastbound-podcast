@@ -29,7 +29,6 @@ class EpisodeMeta(BaseModel):
     description_en: str = ""
     original_chapters: list[Chapter] = Field(default_factory=list)
     has_video: bool = False
-    render_video: bool = False
     raw_media_path: str = ""
     cover_path: str | None = None
 
@@ -98,7 +97,7 @@ class TTSChunkResult(BaseModel):
     peak_memory_mb: float | None = None
     token_count: int | None = None
     attempts: int = 1
-    compressed_by_llm: bool = False
+    # "compressed" 是 v0.2.x 遗留值（v0.3.0 起不再产生），保留以兼容旧 workspace 的续跑
     qc_status: Literal["pass", "regen", "compressed", "failed"] = "pass"
     qc_flags: list[str] = Field(default_factory=list)
 
@@ -108,18 +107,18 @@ class TTSManifest(BaseModel):
 
 
 class AlignmentItem(BaseModel):
+    """单个 turn 在中文独立时间轴上的位置（无变速、无补静音）。"""
+
     turn_id: int
     place_start: float
-    speed_ratio: float = 1.0
-    borrowed_sec: float = 0.0
-    needs_compress: bool = False
+    place_end: float
 
 
 class AlignmentPlan(BaseModel):
     items: list[AlignmentItem] = Field(default_factory=list)
-    global_speed_ratio: float = 1.0
-    drift_sec: float = 0.0
     total_duration: float = 0.0
+    english_span_sec: float = 0.0
+    length_ratio: float = 1.0
 
 
 class ProgressSnapshot(BaseModel):

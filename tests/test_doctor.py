@@ -50,9 +50,9 @@ def test_env_missing_triggers_warn_or_fail(cfg, monkeypatch):
 
 
 def test_config_validation(cfg):
-    cfg.mastering.audio_only_video_fps = 0
+    cfg.mastering.min_turn_gap_sec = -1.0
     assert check_config(cfg).status == FAIL
-    cfg.mastering.audio_only_video_fps = 5
+    cfg.mastering.min_turn_gap_sec = 0.2
     assert check_config(cfg).status == PASS
     cfg.diarization.num_speakers = 5
     assert check_config(cfg).status == FAIL

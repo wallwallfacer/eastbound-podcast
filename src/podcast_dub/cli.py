@@ -47,7 +47,6 @@ def candidate_to_meta(candidate: SourceCandidate, cfg: Settings) -> EpisodeMeta:
         duration_sec=float(candidate.duration_sec or 0.0),
         description_en=candidate.description_en,
         has_video=False,
-        render_video=cfg.mastering.render_video,
     )
     return meta
 
@@ -77,7 +76,6 @@ def add(
     uri: str = typer.Argument(..., help="本地文件 / 单集 URL / 播客 RSS"),
     latest: int = typer.Option(1, "--latest", help="RSS 模式下拉取最新 N 期"),
     match: str | None = typer.Option(None, "--match", help="RSS 模式按标题关键词过滤"),
-    no_video: bool = typer.Option(False, "--no-video", help="只下音频并跳过 MP4 渲染"),
     force: bool = typer.Option(False, "--force", help="source_uri 已存在时重新入队"),
     section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
     as_json: bool = typer.Option(False, "--json", help="输出可解析的 JSON（含 episode_id，便于脚本接力）"),
@@ -127,9 +125,6 @@ def add(
                 continue
             db.delete_episode(existing["episode_id"])
         meta = candidate_to_meta(candidate, cfg)
-        if no_video:
-            meta.has_video = False
-            meta.render_video = False
         workspace_path = meta.episode_id
         episode_dir = cfg.episode_dir(workspace_path)
         episode_dir.mkdir(parents=True, exist_ok=True)
@@ -207,7 +202,7 @@ def list_cmd(
     table = Table(title=title_text)
     table.add_column("episode_id", no_wrap=True)
     table.add_column("title", max_width=32, overflow="ellipsis", no_wrap=True)
-    for column in ("status", "stage", "时长", "video", "publish"):
+    for column in ("status", "stage", "时长", "源视频", "publish"):
         table.add_column(column, no_wrap=True)
     for row in rows:
         table.add_row(
@@ -216,7 +211,7 @@ def list_cmd(
             row["status"],
             row["current_stage"] or "-",
             f"{row['duration_sec'] or 0:.0f}s" if row["duration_sec"] else "-",
-            "yes" if row["render_video"] else "no",
+            "yes" if row["has_video"] else "no",
             row["publish_status"],
         )
     console.print(table)
@@ -229,7 +224,6 @@ def run(
     until: str | None = typer.Option(None, "--until", help="跑到指定阶段（s1..s7）"),
     jobs: int = typer.Option(1, "--jobs", help="并行任务数（MVP 仅支持 1）"),
     no_caffeinate: bool = typer.Option(False, "--no-caffeinate"),
-    no_video: bool = typer.Option(False, "--no-video"),
     section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
 ):
     """串行执行流水线。"""
@@ -255,7 +249,7 @@ def run(
         file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logging.getLogger().addHandler(file_handler)
         try:
-            run_episode(cfg, db, episode_id, until=until, caffeinate=not no_caffeinate, force_no_video=no_video)
+            run_episode(cfg, db, episode_id, until=until, caffeinate=not no_caffeinate)
             console.print(f"[green]完成[/green] {episode_id}")
         except Exception as exc:  # noqa: BLE001
             failures += 1

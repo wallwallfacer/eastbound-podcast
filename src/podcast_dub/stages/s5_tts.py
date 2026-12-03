@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 
 from ..config import Settings
-from ..engines.llm_client import LLMClient
 from ..engines.qwen3_mlx_tts import Qwen3MlxTTSEngine
 from ..interfaces.tts import TTSEngine
 from ..models import SpeakerRefs, TTSChunkResult, TranslatedDocument, TranslatedTurn
@@ -23,10 +22,7 @@ from ..utils.media import (
 )
 from ..utils.memory import release_memory
 from ..utils.progress import ProgressWriter
-from ..utils.text_budget import count_zh_budget, trim_to_budget
-from ..utils.text_norm import normalize_tts_text
 from .base import Stage, StageContext
-from .s6_mastering import compute_alignment_plan
 
 log = logging.getLogger(__name__)
 
@@ -121,26 +117,6 @@ class TTSStage(Stage):
             return last_result
         raise RuntimeError(f"turn {turn.turn_id} 合成失败")
 
-    def _compress(self, ctx: StageContext, llm: LLMClient, turn: TranslatedTurn, max_chars: int) -> str | None:
-        system = ctx.cfg.prompt_text("compress_turn.md")
-        payload = {
-            "text_zh": turn.text_zh,
-            "target_max_chars": max_chars,
-            "current_duration": turn.target_duration,
-            "target_duration": turn.target_duration,
-        }
-        try:
-            data = llm.chat_json(system, json.dumps(payload, ensure_ascii=False))
-        except Exception as exc:  # noqa: BLE001
-            log.warning("压缩失败：%s", str(exc)[:200])
-            return None
-        text = (data.get("text_zh") or "").strip()
-        if not text:
-            return None
-        if count_zh_budget(text, ctx.cfg.llm.chars_per_zh_han, ctx.cfg.llm.chars_per_zh_en_word) > max_chars:
-            text = trim_to_budget(text, max_chars, ctx.cfg.llm.chars_per_zh_han, ctx.cfg.llm.chars_per_zh_en_word)
-        return text
-
     # -- run -----------------------------------------------------------
     def run(self, ctx: StageContext) -> dict:
         started = time.time()
@@ -154,7 +130,6 @@ class TTSStage(Stage):
         jsonl = ctx.work / "tts_manifest.jsonl"
         done = read_manifest_jsonl(jsonl)
         engine = self.engine(ctx)
-        llm = LLMClient(cfg)
         progress = ProgressWriter(ctx.progress_path, "s5", total=len(doc.turns), interval=cfg.pipeline.heartbeat_sec)
         progress.done = len(done)
         if done:
@@ -182,33 +157,6 @@ class TTSStage(Stage):
                 if written % max(1, cfg.tts.cache_clear_interval) == 0:
                     release_memory()
 
-        # ---- 对齐驱动的压缩重跑（唯一触发标准）----
-        durations = {tid: r.actual_duration for tid, r in results.items()}
-        plan = compute_alignment_plan(doc.turns, durations, cfg)
-        to_compress = [item.turn_id for item in plan.items if item.needs_compress]
-        if to_compress:
-            log.info("对齐预演判定 %d 句需压缩重跑", len(to_compress))
-            by_id = {t.turn_id: t for t in doc.turns}
-            for turn_id in to_compress:
-                turn = by_id[turn_id]
-                max_chars = max(4, int(turn.max_zh_chars * 0.72))
-                compressed = self._compress(ctx, llm, turn, max_chars)
-                if compressed is None:
-                    continue
-                turn.text_zh = compressed
-                turn.tts_text = normalize_tts_text(
-                    compressed, tuple(ctx.glossary.spell_out_acronyms), spell_out=False
-                )
-                ref = refs.get(turn.speaker) or next(iter(refs.values()))
-                result = self._synthesize_turn(ctx, engine, turn, ref, attempts_offset=1)
-                result.compressed_by_llm = True
-                result.qc_status = "compressed"
-                result.qc_flags = sorted(set(result.qc_flags + ["compress_llm"]))
-                results[turn_id] = result
-                with jsonl.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(result.model_dump(mode="json"), ensure_ascii=False) + "\n")
-                atomic_write_json(ctx.work / "translated_zh.json", doc)
-
         if hasattr(engine, "unload"):
             engine.unload()
         self._snapshot(ctx, results)
@@ -220,7 +168,7 @@ class TTSStage(Stage):
             "elapsed_sec": round(time.time() - started, 2),
             "turns": len(results),
             "words": words,
-            "retries": retries + len(to_compress),
+            "retries": retries,
             "rtf_avg": round(sum(rtf_values) / len(rtf_values), 3) if rtf_values else None,
             "peak_mem_mb": round(max(peaks), 1) if peaks else None,
         }

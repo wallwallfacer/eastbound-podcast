@@ -25,7 +25,6 @@ class ToolsCfg(Strict):
 
 class IngestCfg(Strict):
     ytdlp_format: str
-    ytdlp_format_audio_only: str
     http_timeout_sec: int = 60
     user_agent: str = "PodcastDub/0.2"
     section: str | None = None
@@ -118,25 +117,18 @@ class TTSCfg(Strict):
 
 
 class MasteringCfg(Strict):
-    turn_gap_sec: float = 0.08
-    max_silence_borrow_sec: float = 0.40
-    min_speed_ratio: float = 0.90
-    max_speed_ratio: float = 1.25
-    drift_warn_sec: float = 1.5
-    drift_global_speed_cap: float = 1.05
+    # --- 中文独立时间轴（SPEC §5 Stage 6）---
+    min_turn_gap_sec: float = 0.20
+    max_turn_gap_sec: float = 1.50
+    tail_pad_sec: float = 0.30
+    length_ratio_warn: float = 1.35
+    # --- 混音与响度 ---
     bg_duck_db: float = -20.0
     target_lufs: float = -16.0
     true_peak_db: float = -1.5
     loudness_range: float = 11.0
     mp3_bitrate: str = "192k"
-    render_video: bool = True
-    video_codec: str = "h264_videotoolbox"
-    video_bitrate: str = "3500k"
-    video_audio_codec: str = "aac"
-    video_audio_bitrate: str = "192k"
-    audio_only_video_fps: int = 5
-    audio_only_video_resolution: str = "1920x1080"
-    cover_canvas_color: str = "#111827"
+    # --- 字幕 ---
     subtitle_font: str = "PingFang SC"
     subtitle_max_zh_chars_per_line: int = 18
     subtitle_max_en_chars_per_line: int = 72

@@ -180,7 +180,7 @@ def synth_media(path, duration=6.0):
     return path
 
 
-def prepare_episode(cfg, db, tmp_path, render_video=True):
+def prepare_episode(cfg, db, tmp_path):
     media = synth_media(tmp_path / "clip.mp4", 6.0)
     meta = EpisodeMeta(
         episode_id="20261201_mock_abcdef",
@@ -190,19 +190,16 @@ def prepare_episode(cfg, db, tmp_path, render_video=True):
         channel_name="Mock",
         duration_sec=6.0,
         has_video=True,
-        render_video=render_video,
     )
     episode_dir = cfg.episode_dir(meta.episode_id)
     (episode_dir / "work").mkdir(parents=True, exist_ok=True)
     atomic_write_json(episode_dir / "meta.json", meta)
     db.insert_episode(meta, meta.episode_id)
-    cfg.mastering.render_video = render_video
     return meta
 
 
-@pytest.mark.parametrize("render_video", [True, False])
-def test_full_pipeline_mock(cfg, db, tmp_path, monkeypatch, render_video):
-    meta = prepare_episode(cfg, db, tmp_path, render_video=render_video)
+def test_full_pipeline_mock(cfg, db, tmp_path, monkeypatch):
+    meta = prepare_episode(cfg, db, tmp_path)
     engine = MockEngine()
     patched = {
         "s2_asr_diarize": FakeS2,
@@ -233,7 +230,17 @@ def test_full_pipeline_mock(cfg, db, tmp_path, monkeypatch, render_video):
     ):
         assert (dist / name).exists(), name
 
-    assert (dist / "episode_zh.mp4").exists() is render_video
+    # v0.3.0：不再产出 MP4；ASS 与 timeline 作为交付物
+    assert not (dist / "episode_zh.mp4").exists()
+    assert (episode_dir / "work" / "timeline.json").exists()
+    assert (dist / "subtitles_bilingual.ass").exists()
+
+    # 中文独立时间轴：句间静音不得超过配置上限
+    timeline = json.loads((episode_dir / "work" / "timeline.json").read_text())
+    starts = sorted(timeline["turns"].values())
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    assert starts[0] == 0.0
+    assert all(gap <= cfg.mastering.max_turn_gap_sec + 4.0 for gap in gaps)
     jsonl = (episode_dir / "work" / "tts_manifest.jsonl").read_text().strip().split("\n")
     assert len(jsonl) == len(SEGMENTS)
     assert engine.calls == len(SEGMENTS)

@@ -8,16 +8,30 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..models import EpisodeMeta, TranslatedDocument
+from ..models import Chapter, EpisodeMeta, TranslatedDocument
 from ..publishers.local_publisher import LocalPublisher
 from ..publishers.s3_rss_publisher import S3RssPublisher
 from ..utils.io import atomic_write_text, human_ts
+from ..utils.timeline import strip_llm_timestamps
 from .base import Stage, StageContext
 
 log = logging.getLogger(__name__)
 
 
-def build_transcript_markdown(meta: EpisodeMeta, doc: TranslatedDocument) -> str:
+def load_timeline(work: Path) -> dict:
+    """读 S6 产出的中文时间轴；缺失时返回空 dict（旧工作区可重跑）。"""
+    path = work / "timeline.json"
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("timeline.json 读取失败，回退原始时间戳：%s", str(exc)[:200])
+        return {}
+
+
+def build_transcript_markdown(meta: EpisodeMeta, doc: TranslatedDocument, timeline: dict | None = None) -> str:
+    starts = (timeline or {}).get("turns") or {}
     frontmatter = [
         "---",
         f"episode_id: {meta.episode_id}",
@@ -37,8 +51,9 @@ def build_transcript_markdown(meta: EpisodeMeta, doc: TranslatedDocument) -> str
         lines += [f"> {doc.summary_zh}", ""]
     for turn in doc.turns:
         role = doc.speaker_roles.get(turn.speaker, turn.speaker)
+        shown_at = starts.get(str(turn.turn_id), turn.start)
         lines += [
-            f"**{role}** `{human_ts(turn.start)}`",
+            f"**{role}** `{human_ts(float(shown_at))}`",
             "",
             turn.text_zh or turn.text_en,
             "",
@@ -48,16 +63,17 @@ def build_transcript_markdown(meta: EpisodeMeta, doc: TranslatedDocument) -> str
     return "\n".join(lines)
 
 
-def build_shownotes_markdown(ctx: StageContext, doc: TranslatedDocument) -> str:
+def build_shownotes_markdown(ctx: StageContext, doc: TranslatedDocument, timeline: dict | None = None) -> str:
     footer = ctx.cfg.publisher.disclaimer_footer
     parts = [f"# {doc.title_zh or ctx.meta.title_en}", ""]
     if doc.summary_zh:
         parts += [doc.summary_zh, ""]
     if doc.shownotes_md:
-        parts += [doc.shownotes_md, ""]
-    if doc.chapters_zh:
+        parts += [strip_llm_timestamps(doc.shownotes_md), ""]
+    chapters = [Chapter.model_validate(c) for c in (timeline or {}).get("chapters") or []] or doc.chapters_zh
+    if chapters:
         parts.append("## 章节")
-        for chapter in doc.chapters_zh:
+        for chapter in chapters:
             parts.append(f"- {human_ts(chapter.start_sec)} {chapter.title}")
         parts.append("")
     parts += ["## 原节目", f"- 标题：{ctx.meta.title_en}", f"- 链接：{ctx.meta.source_uri}", ""]
@@ -78,8 +94,9 @@ class ArchivePublishStage(Stage):
         doc = TranslatedDocument.model_validate(
             json.loads((ctx.work / "translated_zh.json").read_text(encoding="utf-8"))
         )
-        atomic_write_text(ctx.dist / "transcript.md", build_transcript_markdown(ctx.meta, doc))
-        atomic_write_text(ctx.dist / "shownotes.md", build_shownotes_markdown(ctx, doc))
+        timeline = load_timeline(ctx.work)
+        atomic_write_text(ctx.dist / "transcript.md", build_transcript_markdown(ctx.meta, doc, timeline))
+        atomic_write_text(ctx.dist / "shownotes.md", build_shownotes_markdown(ctx, doc, timeline))
 
         result = {"uploaded": [], "skipped": [], "feed_url": ""}
         if ctx.cfg.publisher.enabled:

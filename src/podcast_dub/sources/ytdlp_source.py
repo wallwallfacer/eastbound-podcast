@@ -64,16 +64,11 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
             )
         return out
 
-    def fetch(
-        self,
-        candidate: SourceCandidate,
-        output_dir: Path,
-        force_no_video: bool = False,
-    ) -> EpisodeMeta:
+    def fetch(self, candidate: SourceCandidate, output_dir: Path) -> EpisodeMeta:
         import yt_dlp
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        opts = self.build_opts(output_dir, force_no_video)
+        opts = self.build_opts(output_dir)
 
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(candidate.source_uri, download=True)
@@ -82,8 +77,9 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
         if media is None:
             raise RuntimeError(f"yt-dlp 未产出媒体文件：{output_dir}")
 
+        # v0.3.0 起只产出音频：下载恒取音轨，has_video 仅记录来源信息（SPEC §5.1）
         probe = probe_media_streams(media)
-        has_video = bool(probe["has_video"]) and not force_no_video
+        has_video = bool(probe["has_video"])
 
         cover = self._ensure_cover(output_dir)
         title = candidate.title_en or info.get("title") or media.stem
@@ -104,19 +100,14 @@ class YtdlpSource(SourceAdapter):  # type: ignore[misc]
             description_en=candidate.description_en or info.get("description") or "",
             original_chapters=self._chapters(info),
             has_video=has_video,
-            render_video=has_video and self.cfg.mastering.render_video,
             raw_media_path=str(media),
             cover_path=str(cover) if cover else None,
         )
 
     # -- helpers --------------------------------------------------------
-    def build_opts(self, output_dir: Path, force_no_video: bool = False) -> dict:
-        """构造 yt-dlp 参数（--no-video 时 format 降级，SPEC F10）。"""
-        fmt = (
-            self.cfg.ingest.ytdlp_format_audio_only
-            if force_no_video
-            else self.cfg.ingest.ytdlp_format
-        )
+    def build_opts(self, output_dir: Path) -> dict:
+        """构造 yt-dlp 参数：恒取音轨，不下载视频流（SPEC §5.1）。"""
+        fmt = self.cfg.ingest.ytdlp_format
         ranges = parse_section(self.cfg.ingest.section)
         opts: dict = {
             "format": fmt,

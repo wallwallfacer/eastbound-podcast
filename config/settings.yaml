@@ -11,8 +11,7 @@ tools:
   ffmpeg_path: "auto"
 
 ingest:
-  ytdlp_format: "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/bestaudio/best"
-  ytdlp_format_audio_only: "bestaudio[ext=m4a]/bestaudio/best"
+  ytdlp_format: "bestaudio[ext=m4a]/bestaudio/best"
   http_timeout_sec: 60
   user_agent: "PodcastDub/0.2 (+https://github.com/local/podcast-dub)"
   section: null
@@ -96,25 +95,15 @@ tts:
   seed: 42
 
 mastering:
-  turn_gap_sec: 0.08
-  max_silence_borrow_sec: 0.40
-  min_speed_ratio: 0.90
-  max_speed_ratio: 1.25
-  drift_warn_sec: 1.5
-  drift_global_speed_cap: 1.05
+  min_turn_gap_sec: 0.20
+  max_turn_gap_sec: 1.50
+  tail_pad_sec: 0.30
+  length_ratio_warn: 1.35
   bg_duck_db: -20.0
   target_lufs: -16.0
   true_peak_db: -1.5
   loudness_range: 11.0
   mp3_bitrate: "192k"
-  render_video: true
-  video_codec: "h264_videotoolbox"
-  video_bitrate: "3500k"
-  video_audio_codec: "aac"
-  video_audio_bitrate: "192k"
-  audio_only_video_fps: 5
-  audio_only_video_resolution: "1920x1080"
-  cover_canvas_color: "#111827"
   subtitle_font: "PingFang SC"
   subtitle_max_zh_chars_per_line: 18
   subtitle_max_en_chars_per_line: 72

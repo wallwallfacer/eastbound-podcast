@@ -62,7 +62,7 @@ def test_migration_from_v01(tmp_path):
 
     db = Database(path)
     row = db.get_episode("old")
-    assert row["render_video"] == 1
+    assert row["render_video"] == 0  # v0.3.0 遗留列恒 0
     assert row["publish_status"] == "none"
     assert row["diarize_device"] is None
     db.close()
@@ -90,7 +90,7 @@ def test_stage_runs_and_metrics_keys(tmp_path):
     import json
 
     metrics = json.loads(runs[0]["metrics_json"])
-    for key in ("elapsed_sec", "retries", "turns", "words", "rtf_avg", "peak_mem_mb", "device", "drift_sec"):
+    for key in ("elapsed_sec", "retries", "turns", "words", "rtf_avg", "peak_mem_mb", "device", "length_ratio"):
         assert key in metrics
     assert metrics["turns"] == 3
     assert db.completed_stages(meta.episode_id) == {"s1_ingest"}
