@@ -1,4 +1,4 @@
-# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.1
+# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.2
 
 > **给实现模型（Coding Agent）的阅读指令**：
 > 本文档是单一事实来源（Single Source of Truth）。请严格遵守本文档定义的文件路径、Pydantic 数据结构、SQLite 表结构、接口签名、Prompt 模板与库调用方式。**禁止擅自引入未声明的外部服务、禁止修改数据契约字段名、禁止实现“非目标范围”内的功能。**
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.3.2 | 2026-12-04 | **字幕优先通道**：`ingest.fetch_subtitles`（默认 `true`）让 S1 在下载音频时用 `--write-subs --write-auto-subs --sub-langs --sub-format json3/vtt/srt/best` 顺带拉源码字幕，字幕落 `work/captions/`（不经 `--convert-subs`，保住 json3 逐词时间戳）；新增 `asr.source = auto\|captions\|whisper` 与 `utils/captions.py`（逐词时间轴去重 → 段 → 统计/门槛），`auto` 下字幕达标就跳过 Whisper，否则回退；**唯一一次 LLM pass**（`prompts/captions_repair.md`）同时做补标点/改明显误听/轻度润色与语义质检（`quality.ok`，过半批次否决则整集回退 Whisper）；确定性门槛（覆盖率/词密度/拉丁字母比）在 LLM 之前跑，不通过不花 token；`--section` 片段按 section 起点平移字幕时间轴；`EpisodeMeta` 增 `captions_path`/`captions_kind`；`download_meta.json` 增 `captions` 块；`dub run/retry --asr` 单次覆盖；Demucs 与背景混音**不变**。 |
 | 0.3.1 | 2026-12-03 | **下载加固**（汲取 `video-download` skill 实战经验）：`YtdlpSource` 下载改走子进程 `sys.executable -m yt_dlp`（可设 `download_timeout_sec` 真超时、可 kill、可清 `.part`、argv 纯函数可单测）；新增反爬凭证 `cookies_from_browser` / `cookies_file`（**默认全关**，`dub add --cookies-from-browser/--cookies` 落库到新列 `episodes.cookies_mode`，Stage 1 优先读 episode 级）；**停止覆盖 UA**（`user_agent: null`，交给 yt-dlp 按平台选择）；下载后硬校验 `validate_download()`（`duration>0`、必须有音轨、整集体积 ≥ `min_media_bytes`、片段时长覆盖率 ≥ `section_duration_ratio_min`）；新增 `work/download_meta.json` 溯源 sidecar；doctor 的 `yt_dlp` 检查改为真实 `--version`，新增「下载凭证」行；失败信息内联三条可操作提示（cookie / 代理 / 升级 yt-dlp）。 |
 | 0.3.0 | 2026-12-02 | **紧凑中文时间轴**：Stage 6 改为「中文独立时间轴」——每句起点 = 上一句结束 + 原英文真实停顿（夹在 `min_turn_gap_sec` 0.20s 与 `max_turn_gap_sec` 1.50s 之间），不再把中文锚定英文起点、不再为凑时间窗补静音/变速（实测同一集静音占比 38% → 7.7%）；**停止产出 MP4**（紧凑轴与原视频必然错位），删除视频渲染/封面画布/`time_stretch` 与 `--no-video`；Stage 5 **删除压缩重译机制**（`compress_turn.md`、`needs_compress`、`compressed_by_llm`）；新增 `work/timeline.json` 与 `utils/timeline.py`，transcript/shownotes/ID3 章节统一改用新时间轴，并删除 LLM 自造的时间戳；`render_video` DB 列降级为遗留列（恒 0），metrics `drift_sec` → `length_ratio`。 |
 | 0.2.1 | 2026-12-01 | **实现校准**（在真实 Apple Silicon 环境跑通后回写）：`mlx_whisper` 无 `vad_filter` 参数改为原生 `no_speech_threshold`/`logprob_threshold`；新增 `diarization.engine`（`auto\|pyannote\|embedding`）与**声纹嵌入路径**（2s 短窗 + 全局 KMeans），解决无 `HF_TOKEN` 时 gated pyannote 管线不可用；`ffmpeg` 自动探测（需 `ass` 滤镜 + `h264_videotoolbox`，精简构建自动改用 `imageio-ffmpeg` 静态版）；`torchaudio<2.9` 钉版；`--section` 片段下载、`dub retry --until`、下游产物清理；音频短于时间窗时保持原速、全局 drift 只做加速校正。 |
@@ -191,6 +192,10 @@ ingest:
   use_system_proxy: true             # false → --proxy ""（直连）
   min_media_bytes: 1048576           # 整集下载体积下限；片段改查时长覆盖率
   section_duration_ratio_min: 0.9    # 片段实际时长 / 请求时长 的下限
+  # v0.3.2 源码字幕（YouTube 等）；json3 保留逐词时间戳，因此不用 --convert-subs
+  fetch_subtitles: true              # false = 完全不请求字幕，S2 只能走 Whisper
+  subtitle_langs: "en.*"             # yt-dlp --sub-langs
+  subtitle_format: "json3/vtt/srt/best"  # 优先级列表
 
 asr:
   whisper_model: "mlx-community/whisper-large-v3-turbo"
@@ -200,6 +205,13 @@ asr:
   initial_prompt_max_tokens: 200
   drop_no_speech_prob: 0.6           # 高于该值的段直接丢弃
   drop_avg_logprob: -1.0             # 低于该值的段直接丢弃
+  # v0.3.2 字幕优先通道（见 Stage 2.0）
+  source: "auto"                     # auto | captions（强制，缺失即报错）| whisper
+  captions_min_coverage: 0.45        # 字幕覆盖时长 / 媒体时长 下限（垃圾检测）
+  captions_min_words_per_min: 60.0   # 词密度下限（音乐/极稀疏字幕一票否决）
+  captions_min_latin_ratio: 0.55     # 拉丁字母占字母总数比例下限（拦非英文轨）
+  captions_repair: true              # 唯一一次 LLM pass：补标点 + 语义质检
+  captions_repair_batch: 40          # 每次 LLM 调用送多少段
 
 diarization:
   enabled: true
@@ -597,7 +609,12 @@ class Publisher(Protocol):
    - **失败文案**：所有下载失败异常末尾内联三条可操作提示——① 加 `--cookies-from-browser chrome`；② 试 `ingest.use_system_proxy: false`；③ `uv pip install -U yt-dlp`；并提示可先用 `video-download` skill 手动下载后 `dub add <本地文件>`。
    - **溯源 sidecar（v0.3.1）**：下载成功后写 `work/download_meta.json`，字段 `created_at / adapter / source_uri / section / format / cookies_mode / ytdlp_version / size_bytes / duration_sec / has_audio / has_video / elapsed_sec`；Stage 1 把其中 `size_bytes`、`elapsed_sec`、`ytdlp_version`、`cookies_mode` 写进 `stage_runs.metrics_json`。
 
-   - **探测视频轨**：下载完成后，扫描 `work/raw_media.*`（排除 `.info.json` 与图片后缀），使用 `ffprobe` 检查是否存在真实视频流（排除仅 1 帧的 ID3 封面流：`avg_frame_rate != "0/0"` 且 `codec_name not in {"mjpeg", "png", "webp"}`），据此准确写入 `meta.has_video`。若生成了 `.webp` 缩略图，用 `ffmpeg` 转为 `work/cover.jpg`。
+   - **字幕失败不拖倒主流程（v0.3.2）**：`fetch()` 在起子进程前清空 `work/captions/`（防旧 lang 残留）；子进程非零退出时，
+     若 `raw_media.*` 已存在且能通过 `validate_download()`，只记 warning 继续（字幕/缩略图后处理失败，例如 YouTube timedtext 429），
+     否则仍按原逻辑失败并附三条提示。
+   - **字幕伴随下载（v0.3.2）**：`ingest.fetch_subtitles == true` 时 argv 追加 `--write-subs --write-auto-subs --sub-langs <subtitle_langs> --sub-format <subtitle_format>` 与 `-o subtitle:<work>/captions/raw_media.%(ext)s`（yt-dlp 会拼成 `raw_media.<lang>.<ext>`）。**不加** `--convert-subs`：`json3` 含逐词 `tOffsetMs`，转 srt 会丢掉词级时间戳。无字幕的站点（X / Apple 单集页）不报错，`captions_path` 为 `null`。
+   - **字幕来源与统计**：`raw_media*.info.json` 里该 lang 在 `subtitles` → `captions_kind=manual`，在 `automatic_captions` → `auto`；`utils/captions.py` 离线算出 `words / coverage_ratio / punct_ratio / latin_ratio` 并写入 `download_meta.json` 的 `captions` 块（含 `usable` / `problems`）与 `EpisodeMeta.captions_path/captions_kind`。
+   - **探测视频轨**：下载完成后，扫描 `work/raw_media.*`（排除 `.info.json`、图片后缀**与字幕后缀** `.json3/.vtt/.srt/.ttml/.srv*`），使用 `ffprobe` 检查是否存在真实视频流（排除仅 1 帧的 ID3 封面流：`avg_frame_rate != "0/0"` 且 `codec_name not in {"mjpeg", "png", "webp"}`），据此准确写入 `meta.has_video`。若生成了 `.webp` 缩略图，用 `ffmpeg` 转为 `work/cover.jpg`。
    - **只取音轨（v0.3.0，取代 F10 的 `--no-video`）**：`format` 恒定 `cfg.ingest.ytdlp_format`（默认 `bestaudio[ext=m4a]/bestaudio/best`），视频源也只下载音轨；`meta.has_video` 仅记录来源信息（由 `ffprobe` 探测），不再影响下游；**MP4 不再产出**，封面图只用于 MP3 ID3 与 RSS `itunes:image`。
 
 ---
@@ -613,6 +630,26 @@ class Publisher(Protocol):
 - 原子写入 `meta.json`；重跑时若 `meta.json` 与两份 WAV 均存在则跳过。
 
 ### Stage 2: `s2_asr_diarize.py` — 人声分离 + 转写 + 说话人分离
+
+**2.0 字幕优先通道（v0.3.2，`utils/captions.py`）**
+
+```text
+字幕文件(json3/vtt/srt) → 逐词时间轴 → 段 → 确定性门槛(纯 Python) → 唯一一次 LLM pass → 
+  → resplit_on_punctuation → turn 切分 → 声纹分离（与 Whisper 路径完全相同）
+```
+
+- 定位：`meta.captions_path`（失效时回退 `work/captions/`、`work/`），优先级 `.json3 > .vtt > .srt`，语言优先 `en*`。
+- 解析：`.json3` 用 `event.tStartMs + segs[].tOffsetMs`；`.vtt` 优先用内联 `<HH:MM:SS.mmm>` 词级标记，否则 cue 内按词数均分；`.srt` 均分。**滚动重复去重**两条规则：① 组间后缀-前缀重叠（且带 0.5s 时间证据，避免误删真实重复词）；② 同一绝对时间同一词（容差 50ms）。
+- 时间轴归一：`t -= parse_section(cfg.ingest.section)[0]`，越界丢弃、裁到 `meta.duration_sec`（`--section` 时字幕是整集绝对时间）。
+- 切段：句末 `.?!`（且跨度 ≥ 1.0s、词数 ≥ 2）/ 词间 gap > `segmenting.split_gap_sec` / 跨度 ≥ `segmenting.hard_max_turn_sec` / 词数 > 120。
+- **确定性门槛**（在 LLM 之前，不通过则 0 token）：`coverage_ratio ≥ asr.captions_min_coverage`、`wpm ≥ asr.captions_min_words_per_min`、`latin_ratio ≥ asr.captions_min_latin_ratio`。标点质量**不**作为否决项。
+- **唯一一次 LLM pass**（`prompts/captions_repair.md`，按 `asr.captions_repair_batch` 分批串行）：入 `{language, terms, segments:[{i,text}]}`，出 `{segments:[{i,text}], quality:{ok,problems}}`。同一次调用完成三件事：补标点/大小写、纠正明显误听、轻度润色；并判断这批文本是否可用（`quality.ok=false` → 非本集/乱码/歌词等）。
+- 结果校验：结构性错误（条数不符 / `i` 顺序不符 / 文本为空）→ **整批**保留原文，`captions_repair_failed += 1`；
+  单段词数变动超预算（`old_words ≥ 4` 且 `|Δ| > max(2, 0.3×原词数)`）→ **只该段**回退原文（`captions_repair_anomalies += 1`），超预算段过半才整批不采纳。
+- 回退规则：`quality.ok=false` 批数 ≥ 50%（常量 `QUALITY_VETO_RATIO`）→ 整集回退 Whisper；全部批次失败且 `punct_ratio < 0.05` → 整集回退 Whisper。`asr.source == "captions"` 时上述情况改为 `RuntimeError`（文案含 `--asr whisper` 提示）。
+- 幂等：结果缓存 `work/captions_repaired.json`（`fingerprint` = 字幕文本 + `prompts/captions_repair.md` 内容哈希 + `llm.model` + 批大小 + `ingest.section`）；属 S2 产物，`dub retry --from s2` 会清掉。
+- 下游零改动：`_speech_turns` / diarization / `assign_speakers_to_segments` 与 Whisper 路径共用，输入仍是 `[{start,end,text}]`。
+- 收益边界：字幕只省 Whisper（约 5–10 分钟/1 小时素材）；**Demucs 仍照跑**（S6 需要 `audio_bg.wav` 做背景压低，S3 参考音用 `audio_vocals.wav`）。
 
 **2.1 人声分离（独立子进程，F7）**
 
@@ -877,10 +914,10 @@ length_ratio   = total_duration / english_span
 | `dub doctor [--deep]` | 运行 Apple Silicon 环境自检（详见 10.2 节）。`--deep` 额外真实加载 pyannote 与 TTS 模型各一次（耗时长、需要 HF Token，**不进 CI**）。 |
 | `dub add <uri> [--latest N] [--match <kw>] [--force] [--section a-b] [--cookies-from-browser <spec>] [--cookies <path>] [--json]` | 自动识别本地文件、播客 RSS Feed 或单集 URL；支持从 RSS 批量发现最新 `N` 条（默认 `1`）或按关键词过滤后写入 SQLite。`source_uri` 已存在时打印既有 `episode_id` 并跳过（`--force` 可强制重新入队，仅重置该条）。下载恒只取音轨（见 5.2 节）；`--section a-b` 只下载片段（yt-dlp `--download-sections`，单位秒，也接受 `MM:SS` 形式）。`--cookies-from-browser <spec>` / `--cookies <path>` 为**反爬凭证**（v0.3.1，互斥；默认不读浏览器数据），入队时写入 `episodes.cookies_mode` 供 Stage 1 使用。`--json` 输出解析列表 `[{episode_id, added, reason, source_uri, title_en, status, workspace_path}]`：重复入队时 `added=false, reason="duplicate"` 并带上既有 `episode_id`，因此**每次 `dub add` 都能拿到可用于后续 `status/run/retry/rm` 的 id**（人类输出末尾也会打印 `下一步：dub status <id>`）。 |
 | `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`has_video`（源是否视频）与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
-| `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--section a-b] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。 |
+| `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--section a-b] [--asr auto\|captions\|whisper] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。`--asr` 单次覆盖 `asr.source`（不落库），非法值退出码 `2`。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |
 | `dub probe-tts --id <episode_id> [--turns-per-speaker 3]` | 对每位说话人渲染试听样音到 `work/probe/`（见 5.6 节 Stage 5），不写清单、不做质检门禁。 |
-| `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。 |
+| `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>] [--asr auto\|captions\|whisper]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。`--asr whisper` + `--from s2` 是字幕不可信时的标准逃生路径（同时清掉 `work/captions_repaired.json`）。 |
 | `dub publish <episode_id>` | 单独重新触发 Stage 7（修改 `shownotes.md` 后重推 RSS）。 |
 | `dub rm <episode_id> [--yes] [--keep-files] [--force]` | 删除任务：先删 `stage_runs` 与 `episodes` 行，再删 workspace 目录并报告释放空间。`status=running` 时默认拒绝（需 `--force`）；`workspace_path` 解析后若越出 `workspace_dir` 一律拒绝（退出码 `2`）；`--keep-files` 只删记录；无 `--yes` 时交互确认。 |
 | `dub clean-work <episode_id>` | 安全清理 `work/` 下的大体积中间 WAV（仅允许对 `completed` 任务执行；保留 `meta.json`、`tts_manifest.jsonl`、`progress.json`）。 |
@@ -1109,3 +1146,8 @@ pythonpath = ["src"]
 | 35 | 整集下载体积下限 | `1048576` 字节 | `ingest.min_media_bytes` | S1 |
 | 36 | 片段时长覆盖率下限 | `0.9` | `ingest.section_duration_ratio_min` | S1 |
 | 37 | 下载重试次数 | `3` | `ingest.download_retries` | S1 |
+| 38 | 字幕覆盖率下限 | `0.45` | `asr.captions_min_coverage` | S2 |
+| 39 | 字幕词密度下限 | `60 wpm` | `asr.captions_min_words_per_min` | S2 |
+| 40 | 字幕拉丁字母比下限 | `0.55` | `asr.captions_min_latin_ratio` | S2 |
+| 41 | 字幕修复批大小 | `40` 段/次 | `asr.captions_repair_batch` | S2 |
+| 42 | 语义质检否决比 | 过半（`0.5`，代码常量） | `QUALITY_VETO_RATIO` | S2 |

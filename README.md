@@ -70,8 +70,8 @@ dist/
 
 | 阶段 | 做什么 | 关键实现 |
 | :--- | :--- | :--- |
-| S1 ingest | 多源拉取 + 16k/44.1k 标准化 | `yt-dlp`（支持 `--section` 片段）、`feedparser`、本地文件 |
-| S2 asr+diarize | Demucs 分离 + Whisper 转写 + 说话人分离 | Demucs 子进程（MPS→CPU 回退）；pyannote 声纹嵌入（2s 短窗）+ 全局 KMeans |
+| S1 ingest | 多源拉取 + 16k/44.1k 标准化 | `yt-dlp`（恒音轨 + 顺带下源码字幕，支持 `--section` 片段）、`feedparser`、本地文件 |
+| S2 asr+diarize | Demucs 分离 + 转写 + 说话人分离 | 有源码字幕则跳过 Whisper（字幕过门限 + LLM 补标点）| Demucs 子进程（MPS→CPU 回退）；pyannote 声纹嵌入（2s 短窗）+ 全局 KMeans |
 | S3 ref mining | 每人 10–15s 黄金参考音 | 打分式挑选 + 三级兜底（`ref_fallback`） |
 | S4 translate | 两阶段翻译 + 字数预算闭环 | Pass1 建档 / Pass2 批翻译 / 超限反馈重试 / 从句裁剪 |
 | S5 tts | Qwen3-TTS 克隆合成 + 质检自愈 | 显式 `lang_code`、禁 `speed`、JSONL 断点续跑、时长偏离换 seed 重合成 |
@@ -109,6 +109,8 @@ ZH  ┃███┃ ␣0.6s ┃████┃ ␣0.2s ┃██████┃
 > ⚠️ **S5 是当前瓶颈**：`mlx-audio` 的 Qwen3-TTS 每次 `generate()` 约 25–40s（模型自报 RTF 0.05–0.24，开销在库内部）。
 > 1 小时单集大约需要 2.5–4 小时。Phase 2 优化方向：长度分桶批处理、`stream=True` 固定上下文、换 0.6B 模型、先出字幕稿再夜间跑 TTS。
 
+> 注：下载本来就是纯音频（`bestaudio[ext=m4a]/bestaudio/best`），字幕通道只省 S2 里的 Whisper（约 5–10 分钟/1 小时素材），**Demucs 仍照跑**（S6 需要 `audio_bg.wav` 做背景压低）。
+
 ## 下载被反爬拦住怎么办
 
 YouTube 等平台会返回 `Sign in to confirm you're not a bot`。PodcastDub 的下载失败信息会直接给出三条处理路径：
@@ -133,8 +135,25 @@ uv run dub add /path/to/video.mp4
 | `ingest.download_timeout_sec` | `1800` | 下载子进程超时，超时后 kill 并清理 `.part` |
 | `ingest.use_system_proxy` | `true` | 公司代理截断 CDN 时改 `false` 直连 |
 | `ingest.min_media_bytes` | `1048576` | 整集下载体积下限（片段改查时长覆盖率） |
+| `ingest.fetch_subtitles` | `true` | 下载音频时顺带拉源码字幕（`work/captions/`），供 S2 跳过 Whisper |
+| `ingest.subtitle_langs` / `subtitle_format` | `en.*` / `json3/vtt/srt/best` | 字幕语言与格式优先级（json3 含逐词时间戳，故不做 `--convert-subs`） |
+| `asr.source` | `auto` | `auto` 有可用字幕就用，否则 Whisper；`captions` 强制（缺失即报错）；`whisper` 强制转写 |
 
-每次下载成功都会写 `work/download_meta.json`（体积/时长/凭证/yt-dlp 版本/耗时），排障时先看它。
+每次下载成功都会写 `work/download_meta.json`（体积/时长/凭证/yt-dlp 版本/耗时/字幕判定），排障时先看它。
+
+### 字幕优先通道（v0.3.2）
+
+```text
+S1 下 m4a + 字幕 → S2 逐词时间轴去重 → 门槛(覆盖率/词密度/拉丁比，纯 Python)
+                → 唯一一次 LLM：补标点 + 改明显误听 + 轻度润色 + 语义质检
+                → turn 切分 → 声纹分离（与 Whisper 路径同一个出口）
+```
+
+字幕不达标（无字幕 / 覆盖太低 / 非英文 / LLM 报乱码过半 / 修复全失败且无标点）时**自动回退 Whisper**；
+想强制某集走 Whisper：`uv run dub retry <id> --from s2 --asr whisper`。
+
+`--section` 片段模式下字幕是整集绝对时间，会自动减去片段起点并裁到媒体时长。
+每次下载的判定结果在 `work/download_meta.json` 的 `captions` 块，`dub status <id>` 的 S2 metrics 里能看到 `asr_source`。
 
 ## 依赖与环境注意
 
@@ -147,7 +166,7 @@ uv run dub add /path/to/video.mp4
 ## 测试
 
 ```bash
-uv run pytest -q            # 103 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
+uv run pytest -q            # 148 用例，全部离线（Mock LLM/TTS/Demucs + ffmpeg 合成音频）
 ```
 
 真机端到端冒烟（需要下载模型与真实 key）由用户执行：`bash scripts/smoke_90s.sh --url <链接> --section 14-74`。

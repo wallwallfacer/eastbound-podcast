@@ -216,3 +216,45 @@ def test_add_json_reports_existing_id_on_duplicate(cli_settings, tmp_path):
     assert second[0]["episode_id"] == first[0]["episode_id"]
     assert second[0]["added"] is False
     assert second[0]["reason"] == "duplicate"
+
+
+# --- dub run --asr（v0.3.2 字幕通道逃生）--------------------------------
+
+
+def test_run_asr_override_rejects_unknown_value(cli_settings):
+    out = RUNNER.invoke(app, ["run", "--asr", "bogus"], **WIDE)
+    assert out.exit_code == 2
+    assert "--asr" in out.output
+
+
+def test_run_asr_override_sets_source(cli_settings, monkeypatch):
+    import podcast_dub.cli as cli
+
+    captured: dict = {}
+
+    def fake_pipeline_run_episode(cfg, db, episode_id, until=None, caffeinate=True):
+        captured["source"] = cfg.asr.source
+        return {}
+
+    monkeypatch.setattr("podcast_dub.pipeline.run_episode", fake_pipeline_run_episode)
+    _seed(cli_settings, "20260101_caps_aaaaaa", status="pending")
+    out = RUNNER.invoke(app, ["run", "--id", "20260101_caps_aaaaaa", "--asr", "whisper"], **WIDE)
+    assert out.exit_code == 0, out.output
+    assert captured["source"] == "whisper"
+    assert cli.ASR_SOURCES == ("auto", "captions", "whisper")
+
+
+def test_retry_asr_override_sets_source(cli_settings, monkeypatch):
+    captured: dict = {}
+
+    def fake_pipeline_run_episode(cfg, db, episode_id, until=None, caffeinate=True):
+        captured["source"] = cfg.asr.source
+        return {}
+
+    monkeypatch.setattr("podcast_dub.pipeline.run_episode", fake_pipeline_run_episode)
+    _seed(cli_settings, "20260101_caps_bbbbbb", status="pending")
+    out = RUNNER.invoke(
+        app, ["retry", "20260101_caps_bbbbbb", "--from", "s2", "--asr", "captions"], **WIDE
+    )
+    assert out.exit_code == 0, out.output
+    assert captured["source"] == "captions"

@@ -32,6 +32,19 @@ def setup_logging(verbose: bool = False) -> None:
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
+ASR_SOURCES = ("auto", "captions", "whisper")
+
+
+def apply_asr_override(cfg: Settings, value: str | None) -> None:
+    """`--asr` 单次覆盖（不落库），用于某集字幕不可信时的逃生。"""
+    if not value:
+        return
+    if value not in ASR_SOURCES:
+        console.print(f"[red]--asr 只支持 {' / '.join(ASR_SOURCES)}[/red]")
+        raise typer.Exit(code=2)
+    cfg.asr.source = value
+
+
 def candidate_to_meta(candidate: SourceCandidate, cfg: Settings) -> EpisodeMeta:
     meta = EpisodeMeta(
         episode_id=make_episode_id(
@@ -240,6 +253,9 @@ def run(
     jobs: int = typer.Option(1, "--jobs", help="并行任务数（MVP 仅支持 1）"),
     no_caffeinate: bool = typer.Option(False, "--no-caffeinate"),
     section: str | None = typer.Option(None, "--section", help="只下载片段，如 14-74（秒）"),
+    asr: str | None = typer.Option(
+        None, "--asr", help="本次运行的转写来源：auto | captions | whisper"
+    ),
 ):
     """串行执行流水线。"""
     setup_logging()
@@ -249,6 +265,7 @@ def run(
     cfg = load_settings()
     if section:
         cfg.ingest.section = section
+    apply_asr_override(cfg, asr)
     db = Database(cfg.db_path)
     from .pipeline import run_episode
 
@@ -330,10 +347,14 @@ def retry(
     episode_id: str = typer.Argument(..., metavar="EPISODE_ID"),
     from_stage: str = typer.Option("s1", "--from", help="从该阶段起重跑"),
     until: str | None = typer.Option(None, "--until", help="跑到指定阶段（s1..s7）"),
+    asr: str | None = typer.Option(
+        None, "--asr", help="本次运行的转写来源：auto | captions | whisper"
+    ),
 ):
     """重置指定阶段及之后的状态并重新执行。"""
     setup_logging()
     cfg = load_settings()
+    apply_asr_override(cfg, asr)
     db = Database(cfg.db_path)
     row = db.get_episode(episode_id)
     if row is None:

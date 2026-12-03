@@ -38,6 +38,10 @@ class IngestCfg(Strict):
     use_system_proxy: bool = True
     min_media_bytes: int = 1048576
     section_duration_ratio_min: float = 0.9
+    # v0.3.2 源码字幕：下载音频时顺带拉字幕（json3 保留逐词时间戳）
+    fetch_subtitles: bool = True
+    subtitle_langs: str = "en.*"
+    subtitle_format: str = "json3/vtt/srt/best"
 
 
 class AsrCfg(Strict):
@@ -48,6 +52,13 @@ class AsrCfg(Strict):
     initial_prompt_max_tokens: int = 200
     drop_no_speech_prob: float = 0.6
     drop_avg_logprob: float = -1.0
+    # --- v0.3.2 字幕优先通道（有可用字幕则跳过 Whisper）---
+    source: Literal["auto", "captions", "whisper"] = "auto"
+    captions_min_coverage: float = 0.45
+    captions_min_words_per_min: float = 60.0
+    captions_min_latin_ratio: float = 0.55
+    captions_repair: bool = True
+    captions_repair_batch: int = 40
 
 
 class DiarizationCfg(Strict):

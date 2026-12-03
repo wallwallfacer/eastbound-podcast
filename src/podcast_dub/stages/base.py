@@ -65,8 +65,8 @@ class Stage:
 
 
 STAGE_ARTIFACTS: dict[str, list[str]] = {
-    "s1_ingest": ["work/audio_16k_mono.wav", "work/audio_44k_stereo.wav", "work/raw_media.*"],
-    "s2_asr_diarize": ["work/diarized_en.json", "work/diarize_chunks"],
+    "s1_ingest": ["work/audio_16k_mono.wav", "work/audio_44k_stereo.wav", "work/raw_media.*", "work/captions"],
+    "s2_asr_diarize": ["work/diarized_en.json", "work/diarize_chunks", "work/captions_repaired.json"],
     "s3_ref_mining": ["work/speaker_refs.json", "work/speaker_refs"],
     "s4_translate": ["work/translated_zh.json"],
     "s5_tts": ["work/tts_manifest.jsonl", "work/tts_manifest.json", "work/tts"],

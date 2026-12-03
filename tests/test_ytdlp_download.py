@@ -248,3 +248,193 @@ def test_apply_cookies_mode_overrides_config(cfg):
     assert cookies_mode_label(cfg) == "file:/tmp/c.txt"
     apply_cookies_mode(cfg, None)
     assert cookies_mode_label(cfg) == "file:/tmp/c.txt"
+
+
+# --------------------------------------------------------------------------
+# 源码字幕（v0.3.2）
+# --------------------------------------------------------------------------
+def test_build_args_subtitles_default_on(cfg, tmp_path):
+    args = build_args(cfg, "https://youtube.com/watch?v=x", tmp_path)
+    for flag in ("--write-subs", "--write-auto-subs"):
+        assert flag in args
+    assert _arg(args, "--sub-langs") == cfg.ingest.subtitle_langs
+    assert _arg(args, "--sub-format") == cfg.ingest.subtitle_format
+    # 字幕落独立子目录，且不做 --convert-subs（保住 json3 逐词时间戳）
+    assert f"subtitle:{tmp_path / 'captions' / 'raw_media.%(ext)s'}" in args
+    assert "--convert-subs" not in args
+
+
+def test_build_args_subtitles_can_be_disabled(cfg, tmp_path):
+    cfg.ingest.fetch_subtitles = False
+    args = build_args(cfg, "https://x.com/a/status/1", tmp_path)
+    for flag in ("--write-subs", "--write-auto-subs", "--sub-langs", "--sub-format"):
+        assert flag not in args
+    assert not any(str(a).startswith("subtitle:") for a in args)
+
+
+def test_find_media_ignores_caption_files(cfg, tmp_path):
+    media = _make_audio(tmp_path / "raw_media.m4a", seconds=1.0)
+    # 字幕文件体积更大也不该被当成媒体
+    (tmp_path / "raw_media.en.json3").write_text("x" * 4096, encoding="utf-8")
+    (tmp_path / "raw_media.en.vtt").write_text("y" * 8192, encoding="utf-8")
+    assert ytdlp_source.YtdlpSource._find_media(tmp_path) == media
+
+
+def test_fetch_records_captions(cfg, tmp_path, monkeypatch):
+    media = _make_audio(tmp_path / "raw_media.m4a", seconds=6.0)
+    assert media.exists()
+    (tmp_path / "raw_media.info.json").write_text(
+        json.dumps({"title": "T", "automatic_captions": {"en": [{"ext": "json3"}]}}),
+        encoding="utf-8",
+    )
+    events = [
+        {
+            "tStartMs": index * 110,
+            "dDurationMs": 110,
+            "segs": [{"utf8": f"word{index} ", "tOffsetMs": 0}],
+        }
+        for index in range(50)
+    ]
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        parts = cmd if isinstance(cmd, (list, tuple)) else [cmd]
+        if any("yt_dlp" in str(part) for part in parts):
+            # 模拟 yt-dlp 把字幕写进 work/captions/raw_media.en.json3
+            caption_dir = tmp_path / "captions"
+            caption_dir.mkdir(parents=True, exist_ok=True)
+            (caption_dir / "raw_media.en.json3").write_text(
+                json.dumps({"events": events}), encoding="utf-8"
+            )
+            return FakeProc()
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    source = ytdlp_source.YtdlpSource(cfg)
+    candidate = ytdlp_source.SourceCandidate(
+        source_type="url", source_uri="https://youtube.com/watch?v=x", title_en="T"
+    )
+    meta = source.fetch(candidate, tmp_path)
+    assert meta.captions_path and meta.captions_path.endswith("raw_media.en.json3")
+    assert meta.captions_kind == "auto"
+    payload = json.loads((tmp_path / "download_meta.json").read_text(encoding="utf-8"))
+    assert payload["captions"]["usable"] is True
+    assert payload["captions"]["words"] == 50
+    assert payload["captions"]["coverage_ratio"] > 0.5
+
+
+def test_local_source_copies_sidecar_captions(cfg, tmp_path):
+    from podcast_dub.sources.local_source import LocalSource
+
+    media = _make_audio(tmp_path / "episode.m4a", seconds=2.0)
+    (tmp_path / "episode.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:02,000\nhello there friend\n", encoding="utf-8"
+    )
+    out = tmp_path / "work"
+    out.mkdir()
+    source = LocalSource(cfg)
+    candidate = source.discover(str(media))[0]
+    meta = source.fetch(candidate, out)
+    assert meta.captions_kind == "manual"
+    assert meta.captions_path and meta.captions_path.endswith("captions/raw_media.srt")
+    assert (out / "captions" / "raw_media.srt").exists()
+
+
+def test_local_source_without_sidecar_has_no_captions(cfg, tmp_path):
+    from podcast_dub.sources.local_source import LocalSource
+
+    media = _make_audio(tmp_path / "bare.m4a", seconds=1.0)
+    out = tmp_path / "work"
+    out.mkdir()
+    source = LocalSource(cfg)
+    meta = source.fetch(source.discover(str(media))[0], out)
+    assert meta.captions_path is None
+    assert meta.captions_kind is None
+
+
+def test_fetch_keeps_media_when_postprocessing_fails(cfg, tmp_path, monkeypatch):
+    """字幕/缩略图后处理报错（如 timedtext 429）不能让整集 S1 失败。"""
+
+    class FakeProc:
+        returncode = 1
+        stdout = ""
+        stderr = "ERROR: Unable to download video subtitles for 'en': HTTP Error 429"
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        parts = cmd if isinstance(cmd, (list, tuple)) else [cmd]
+        if any("yt_dlp" in str(part) for part in parts):
+            _make_audio(tmp_path / "raw_media.m4a", seconds=3.0)
+            return FakeProc()
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    source = ytdlp_source.YtdlpSource(cfg)
+    candidate = ytdlp_source.SourceCandidate(
+        source_type="url", source_uri="https://youtube.com/watch?v=x", title_en="T"
+    )
+    meta = source.fetch(candidate, tmp_path)
+    assert meta.raw_media_path.endswith("raw_media.m4a")
+    assert meta.captions_path is None
+
+
+def test_fetch_still_fails_when_media_missing(cfg, tmp_path, monkeypatch):
+    class FakeProc:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: FakeProc())
+    source = ytdlp_source.YtdlpSource(cfg)
+    candidate = ytdlp_source.SourceCandidate(
+        source_type="url", source_uri="https://youtube.com/watch?v=x", title_en="T"
+    )
+    with pytest.raises(RuntimeError, match="yt-dlp 下载失败"):
+        source.fetch(candidate, tmp_path)
+
+
+def test_fetch_clears_stale_captions(cfg, tmp_path, monkeypatch):
+    stale = tmp_path / "captions"
+    stale.mkdir()
+    (stale / "raw_media.de.vtt").write_text("WEBVTT\n", encoding="utf-8")
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        parts = cmd if isinstance(cmd, (list, tuple)) else [cmd]
+        if any("yt_dlp" in str(part) for part in parts):
+            _make_audio(tmp_path / "raw_media.m4a", seconds=1.0)
+            return FakeProc()
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    source = ytdlp_source.YtdlpSource(cfg)
+    source.fetch(
+        ytdlp_source.SourceCandidate(
+            source_type="url", source_uri="https://x.com/a/status/1", title_en="T"
+        ),
+        tmp_path,
+    )
+    assert not (stale / "raw_media.de.vtt").exists()
+
+
+def test_captions_kind_prefers_exact_lang(cfg):
+    info = {
+        "subtitles": {"en-US": [{"ext": "vtt"}]},
+        "automatic_captions": {"en": [{"ext": "json3"}]},
+    }
+    assert ytdlp_source.YtdlpSource._captions_kind(info, "en") == "auto"
+    assert ytdlp_source.YtdlpSource._captions_kind(info, "en-US") == "manual"
+    assert ytdlp_source.YtdlpSource._captions_kind({"subtitles": {}}, "en") is None

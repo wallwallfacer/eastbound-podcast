@@ -16,7 +16,15 @@ import numpy as np
 
 from ..config import Glossary, Settings
 from ..models import DiarizedTranscript, RawSegment
-from ..utils.io import atomic_write_json
+from ..utils.captions import (
+    caption_stats,
+    captions_usable,
+    find_caption_file,
+    load_words,
+    resplit_on_punctuation,
+    words_to_segments,
+)
+from ..utils.io import atomic_write_json, parse_section
 from ..utils.media import (
     decode_audio,
     effective_speech_sec,
@@ -29,6 +37,18 @@ from ..utils.progress import ProgressWriter
 from .base import Stage, StageContext
 
 log = logging.getLogger(__name__)
+
+# 字幕语义质检：过半批次被 LLM 判为不可用 -> 整集回退 Whisper
+QUALITY_VETO_RATIO = 0.5
+CAPTION_STATS_KEYS = (
+    "segments",
+    "words",
+    "coverage_ratio",
+    "wpm",
+    "punct_ratio",
+    "latin_ratio",
+    "mean_seg_sec",
+)
 
 
 @contextmanager
@@ -196,6 +216,77 @@ def cluster_segment_labels(
     return [rename[int(label)] for label in labels]
 
 
+def _caption_fingerprint(path: str, segments: list[dict], cfg: Settings, prompt: str) -> str:
+    """修复缓存指纹：字幕文本 + prompt 内容 + 模型 + 批大小 + section。"""
+    import hashlib
+
+    payload = json.dumps(
+        {
+            "path": Path(path).name if path else "",
+            "texts": [seg.get("text", "") for seg in segments],
+            "prompt": hashlib.sha1(prompt.encode("utf-8")).hexdigest(),
+            "model": cfg.llm.model,
+            "batch": cfg.asr.captions_repair_batch,
+            "section": cfg.ingest.section or "",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _read_caption_cache(path: Path, fingerprint: str) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("fingerprint") != fingerprint:
+        return None
+    segments = data.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return None
+    return data
+
+
+def validate_repair(data: object, batch: list[dict]) -> tuple[list[str], bool]:
+    """校验 LLM 批量修复结果。
+
+    结构性错误（条数/顺序/空文本）→ `([], False)`，整批保留原文。
+    单段改写超预算 → 只该段回退原文，同批其它段仍用修复结果；
+    超预算段过半则整批不采纳（`False`）。
+    """
+    if not isinstance(data, dict):
+        return [], False
+    items = data.get("segments")
+    if not isinstance(items, list) or len(items) != len(batch):
+        return [], False
+    texts: list[str] = []
+    anomalies = 0
+    for expected, item in enumerate(items):
+        if not isinstance(item, dict):
+            return [], False
+        try:
+            index = int(item.get("i"))
+        except (TypeError, ValueError):
+            return [], False
+        if index != expected:
+            return [], False
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return [], False
+        original = (batch[expected].get("text") or "").strip()
+        old_words = len(original.split())
+        new_words = len(text.split())
+        if old_words >= 4 and abs(new_words - old_words) > max(2, int(0.3 * old_words)):
+            anomalies += 1
+            texts.append(original)
+            continue
+        texts.append(text.strip())
+    return texts, anomalies * 2 <= len(batch)
+
+
 def build_initial_prompt(cfg: Settings, glossary: Glossary) -> str | None:
     """asr.initial_prompt_mode == "glossary" 时用 keep_english 前 N token 作 initial_prompt。"""
     if cfg.asr.initial_prompt_mode == "off" or not glossary.keep_english:
@@ -353,7 +444,177 @@ class AsrDiarizeStage(Stage):
             return ctx.work / "audio_vocals_16k.wav"
         return ctx.work / "audio_16k_mono.wav"
 
+    # -- 字幕通道（v0.3.2）-----------------------------------------------
+    def _caption_path(self, ctx: StageContext) -> Path | None:
+        recorded = ctx.meta.captions_path
+        if recorded:
+            original = Path(recorded)
+            for candidate in (original, ctx.work / "captions" / original.name, ctx.work / original.name):
+                if candidate.exists():
+                    return candidate
+        return find_caption_file(ctx.work)
+
+    def _segments_from_captions(self, ctx: StageContext) -> tuple[list[dict] | None, dict]:
+        """字幕 -> 段 + 统计。返回 (None, stats) 表示不可用（含 reason/problems）。"""
+        cfg = ctx.cfg
+        path = self._caption_path(ctx)
+        if path is None:
+            return None, {"reason": "no_caption_file"}
+        rng = parse_section(cfg.ingest.section)
+        offset = rng[0] if rng else 0.0
+        words = load_words(path)
+        segments = words_to_segments(
+            words, cfg, offset_sec=offset, media_duration=ctx.meta.duration_sec or None
+        )
+        stats = caption_stats(segments, ctx.meta.duration_sec)
+        usable, problems = captions_usable(stats, cfg)
+        stats = {"path": str(path), "offset_sec": round(offset, 3), **stats}
+        if not segments:
+            return None, {**stats, "reason": "empty_captions", "problems": problems}
+        if not usable:
+            return None, {**stats, "reason": "gate", "problems": problems}
+        return segments, stats
+
+    def _repair_captions(
+        self, ctx: StageContext, segments: list[dict], stats: dict
+    ) -> tuple[list[dict] | None, dict]:
+        """唯一一次 LLM pass：补标点/改明显误听 + 语义质检（SPEC Stage 2）。
+
+        返回 (段, metrics)；首个元素为 None 表示字幕被语义质检整体否决（应回退 Whisper）。
+        """
+        cfg = ctx.cfg
+        metrics = {
+            "captions_repair_batches": 0,
+            "captions_repair_failed": 0,
+            "captions_repair_anomalies": 0,
+            "captions_llm_veto": 0,
+        }
+        if not segments or not cfg.asr.captions_repair:
+            return segments, metrics
+
+        system = cfg.prompt_text("captions_repair.md")
+        fingerprint = _caption_fingerprint(stats.get("path", ""), segments, cfg, system)
+        cache_path = ctx.work / "captions_repaired.json"
+        cached = _read_caption_cache(cache_path, fingerprint)
+        if cached is not None:
+            log.info("字幕修复命中缓存：%s", cache_path.name)
+            return cached["segments"], {**metrics, **(cached.get("metrics") or {})}
+
+        from ..engines.llm_client import LLMClient, LLMError
+
+        llm = LLMClient(cfg)
+        terms = list(ctx.glossary.keep_english)[:60]
+        batch_size = max(1, cfg.asr.captions_repair_batch)
+        batches = [segments[i : i + batch_size] for i in range(0, len(segments), batch_size)]
+        progress = ProgressWriter(ctx.progress_path, "s2", total=len(batches), interval=cfg.pipeline.heartbeat_sec)
+        repaired: list[dict] = []
+        veto = 0
+        failed = 0
+        anomalies = 0
+        for index, batch in enumerate(batches):
+            payload = {
+                "language": cfg.asr.language,
+                "terms": terms,
+                "segments": [{"i": i, "text": seg["text"]} for i, seg in enumerate(batch)],
+            }
+            note = f"captions repair {index + 1}/{len(batches)}"
+            try:
+                data = llm.chat_json(system, json.dumps(payload, ensure_ascii=False))
+            except LLMError as exc:
+                log.warning("字幕修复第 %d/%d 批失败，保留原文：%s", index + 1, len(batches), str(exc)[:200])
+                failed += 1
+                repaired.extend(batch)
+                progress.tick(1, note=f"{note} (failed)")
+                continue
+            texts, ok = validate_repair(data, batch)
+            if ok:
+                for seg, text in zip(batch, texts):
+                    if text == (seg.get("text") or "").strip():
+                        anomalies += 1
+                    repaired.append({**seg, "text": text})
+            else:
+                log.warning("字幕修复第 %d/%d 批未被采纳（条数/顺序异常或改写过多），保留原文", index + 1, len(batches))
+                failed += 1
+                repaired.extend(batch)
+            quality = data.get("quality") if isinstance(data, dict) else None
+            if isinstance(quality, dict) and quality.get("ok") is False:
+                veto += 1
+                log.warning(
+                    "字幕修复第 %d/%d 批报语义不可用：%s",
+                    index + 1,
+                    len(batches),
+                    str(quality.get("problems"))[:200],
+                )
+            progress.tick(1, note=note)
+
+        metrics.update(
+            captions_repair_batches=len(batches),
+            captions_repair_failed=failed,
+            captions_repair_anomalies=anomalies,
+            captions_llm_veto=veto,
+        )
+        if veto / max(1, len(batches)) >= QUALITY_VETO_RATIO:
+            log.warning("字幕语义质检否决 %d/%d 批，整集回退 Whisper", veto, len(batches))
+            return None, metrics
+        if failed == len(batches) and caption_stats(repaired, ctx.meta.duration_sec)["punct_ratio"] < 0.05:
+            log.warning("字幕修复全失败且无标点，整集回退 Whisper")
+            return None, metrics
+
+        atomic_write_json(
+            cache_path,
+            {"fingerprint": fingerprint, "segments": repaired, "metrics": metrics},
+        )
+        return repaired, metrics
+
     def _transcribe(self, ctx: StageContext) -> list[dict]:
+        """转写入口：优先源码字幕（v0.3.2），不可用时回退 Whisper。"""
+        started = time.time()
+        cfg = ctx.cfg
+        if cfg.asr.source in ("auto", "captions"):
+            segments, stats = self._segments_from_captions(ctx)
+            if segments is not None:
+                repaired, repair_metrics = self._repair_captions(ctx, segments, stats)
+                if repaired is not None:
+                    repaired = resplit_on_punctuation(repaired, cfg.segmenting.max_turn_sec)
+                    ctx.extras["asr_source"] = "captions"
+                    ctx.extras["captions_stats"] = stats
+                    ctx.extras["captions_repair"] = repair_metrics
+                    ctx.extras["asr_elapsed_sec"] = round(time.time() - started, 2)
+                    log.info(
+                        "字幕通道命中：%s（%d 段，覆盖率 %.2f，标点 %.1f/100 词，%.1fs）",
+                        Path(stats.get("path", "")).name,
+                        len(repaired),
+                        stats.get("coverage_ratio", 0.0),
+                        stats.get("punct_ratio", 0.0),
+                        ctx.extras["asr_elapsed_sec"],
+                    )
+                    return [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in repaired]
+                stats = {**stats, "reason": "llm_veto", **repair_metrics}
+            else:
+                repair_metrics = {}
+            ctx.extras["captions_stats"] = stats
+            ctx.extras["captions_repair"] = repair_metrics
+            if cfg.asr.source == "captions":
+                raise RuntimeError(
+                    "asr.source=captions 但没有可用字幕："
+                    f"{stats.get('reason') or stats.get('problems') or '未找到字幕文件'}\n"
+                    "处理：改用 --asr whisper 重跑 s2，或检查 ingest.fetch_subtitles / 手动放置字幕"
+                )
+            log.warning(
+                "字幕不可用，回退 Whisper：%s %s",
+                stats.get("reason") or "decided",
+                stats.get("problems") or "",
+            )
+        return self._whisper_transcribe(ctx)
+
+    def _whisper_transcribe(self, ctx: StageContext) -> list[dict]:
+        started = time.time()
+        segments = self._whisper_run(ctx)
+        ctx.extras["asr_source"] = "whisper"
+        ctx.extras["asr_elapsed_sec"] = round(time.time() - started, 2)
+        return segments
+
+    def _whisper_run(self, ctx: StageContext) -> list[dict]:
         import mlx_whisper
 
         cfg = ctx.cfg
@@ -606,4 +867,12 @@ class AsrDiarizeStage(Stage):
             "elapsed_sec": round(time.time() - started, 2),
             "turns": len(mapped),
             "device": transcript.diarize_device,
+            "asr_source": ctx.extras.get("asr_source", "whisper"),
+            "asr_elapsed_sec": ctx.extras.get("asr_elapsed_sec"),
+            "captions": {
+                key: value
+                for key, value in (ctx.extras.get("captions_stats") or {}).items()
+                if key in CAPTION_STATS_KEYS
+            },
+            **(ctx.extras.get("captions_repair") or {}),
         }

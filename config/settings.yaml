@@ -25,6 +25,10 @@ ingest:
   use_system_proxy: true       # false → yt-dlp 直连（--proxy ""）
   min_media_bytes: 1048576     # 整集下载体积下限（片段改查时长覆盖率）
   section_duration_ratio_min: 0.9
+  # 源码字幕（YouTube 等）：顺带下载；json3 保留逐词时间戳，不用 --convert-subs
+  fetch_subtitles: true
+  subtitle_langs: "en.*"
+  subtitle_format: "json3/vtt/srt/best"
 
 asr:
   whisper_model: "mlx-community/whisper-large-v3-turbo"
@@ -34,6 +38,13 @@ asr:
   initial_prompt_max_tokens: 200
   drop_no_speech_prob: 0.6
   drop_avg_logprob: -1.0
+  # 字幕优先通道：auto = 有可用字幕就用，否则 Whisper；captions = 强制字幕（缺失即报错）
+  source: "auto"
+  captions_min_coverage: 0.45      # 字幕覆盖时长 / 媒体时长，低于此判为垃圾
+  captions_min_words_per_min: 60.0 # 词密度下限（音乐/极稀疏字幕一票否决）
+  captions_min_latin_ratio: 0.55   # 拉丁字母占比下限（拦截非英文/自动翻译轨）
+  captions_repair: true            # 送 LLM 补标点/改明显误听 + 语义质检（唯一一次 LLM pass）
+  captions_repair_batch: 40
 
 diarization:
   enabled: true

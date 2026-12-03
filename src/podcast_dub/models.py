@@ -31,6 +31,9 @@ class EpisodeMeta(BaseModel):
     has_video: bool = False
     raw_media_path: str = ""
     cover_path: str | None = None
+    # v0.3.2：源码字幕（json3/vtt/srt）。旧 meta.json 缺这两列时按无字幕处理
+    captions_path: str | None = None
+    captions_kind: Literal["manual", "auto"] | None = None
 
 
 class RawSegment(BaseModel):

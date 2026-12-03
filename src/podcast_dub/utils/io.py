@@ -68,6 +68,32 @@ def attach_section_suffix(uri: str, section: str | None) -> str:
     return f"{uri}{SECTION_SUFFIX}{section}" if section else uri
 
 
+def parse_section(section: str | None) -> tuple[float, float] | None:
+    """`"14-74"` / `"00:00:14-00:01:14"` -> (start, end)。
+
+    也接受 `"MM:SS-MM:SS"` / `"HH:MM:SS-HH:MM:SS"` 形式的冒号时间。
+    """
+    if not section:
+        return None
+    parts = section.split("-")
+    if len(parts) != 2:
+        raise ValueError(f"非法 --section: {section}（应为 start-end）")
+    start, end = (_parse_time(p) for p in parts)
+    if end <= start:
+        raise ValueError(f"--section 结束时间必须大于开始时间: {section}")
+    return start, end
+
+
+def _parse_time(value: str) -> float:
+    value = value.strip()
+    if ":" not in value:
+        return float(value)
+    total = 0.0
+    for chunk in value.split(":"):
+        total = total * 60 + float(chunk)
+    return total
+
+
 def utcnow_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
