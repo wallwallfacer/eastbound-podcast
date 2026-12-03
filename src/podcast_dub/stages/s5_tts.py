@@ -151,15 +151,21 @@ class TTSStage(Stage):
         refs: dict[str, SpeakerRef],
         progress: ProgressWriter,
     ) -> tuple[int, dict[str, list[TurnJob]]]:
-        """返回 (已完成句数, 需要串行补跑的剩余分组)。"""
+        """至多 `parallel_workers` 个 worker 并发；返回 (完成句数, 需串行补跑的分组)。"""
         cfg = ctx.cfg
         shard_dir = ctx.work / "tts_shards"
         shard_dir.mkdir(parents=True, exist_ok=True)
-        ctx_msg = mp.get_context("spawn")
+        mp_ctx = mp.get_context("spawn")
         cfg_dump = cfg.model_dump()
-        procs: list[tuple[mp.process.BaseProcess, str, Path, list[TurnJob]]] = []
+        workers = max(1, int(cfg.tts.parallel_workers))
+        stall_limit = float(cfg.tts.worker_stall_timeout_sec)
 
-        for speaker, jobs in groups.items():
+        queue = list(groups.items())
+        running: list[dict] = []
+        finished: dict[str, list[TurnJob]] = {}
+        completed_ids: set[int] = set()
+
+        def spawn(speaker: str, jobs: list[TurnJob]) -> dict:
             ref = refs[speaker]
             shard = shard_dir / f"{speaker}.jsonl"
             payload = {
@@ -171,47 +177,66 @@ class TTSStage(Stage):
                 "ref_text": ref.ref_text,
                 "jobs": [job.to_dict() for job in jobs],
             }
-            proc = ctx_msg.Process(target=worker_main, args=(payload,), daemon=False)
+            proc = mp_ctx.Process(target=worker_main, args=(payload,), daemon=False)
             proc.start()
-            procs.append((proc, speaker, shard, jobs))
             log.info("worker 已启动：%s（%d 句，pid=%s）", speaker, len(jobs), proc.pid)
+            return {
+                "proc": proc,
+                "speaker": speaker,
+                "jobs": jobs,
+                "shard": shard,
+                "count": 0,
+                "last_at": time.time(),
+            }
 
-        completed: set[int] = set()
-        stall_limit = float(cfg.tts.worker_stall_timeout_sec)
-        last_counts = {speaker: 0 for _, speaker, _, _ in procs}
-        last_progress_at = {speaker: time.time() for _, speaker, _, _ in procs}
-        failed_speakers: dict[str, list[TurnJob]] = {}
+        try:
+            while queue or running:
+                while queue and len(running) < workers:
+                    speaker, jobs = queue.pop(0)
+                    running.append(spawn(speaker, jobs))
 
-        while any(proc.is_alive() for proc, *_ in procs):
-            time.sleep(1.0)
-            now = time.time()
-            for proc, speaker, shard, jobs in procs:
-                done_now = len(read_shard_lines([shard]))
-                if done_now > last_counts[speaker]:
-                    progress.tick(done_now - last_counts[speaker])
-                    last_counts[speaker] = done_now
-                    last_progress_at[speaker] = now
-                if proc.is_alive() and (now - last_progress_at[speaker]) > stall_limit:
-                    log.error("worker %s 超过 %.0fs 无新产物，判定卡死并终止", speaker, stall_limit)
-                    proc.terminate()
-            if progress.path is not None and now - getattr(progress, "_last", 0.0) > cfg.pipeline.heartbeat_sec:
-                progress.force()
+                time.sleep(1.0)
+                now = time.time()
+                still_running = []
+                for item in running:
+                    done_now = len(read_shard_lines([item["shard"]]))
+                    if done_now > item["count"]:
+                        progress.tick(done_now - item["count"])
+                        item["count"] = done_now
+                        item["last_at"] = now
+                    if item["proc"].is_alive():
+                        if now - item["last_at"] > stall_limit:
+                            log.error(
+                                "worker %s 超过 %.0fs 无新产物，判定卡死并终止",
+                                item["speaker"],
+                                stall_limit,
+                            )
+                            item["proc"].terminate()
+                        still_running.append(item)
+                        continue
+                    # 进程已退出：统计完成情况
+                    item["proc"].join(timeout=30)
+                    items = read_shard_lines([item["shard"]])
+                    ok_ids = {r.turn_id for r in items if r.qc_status != "failed"}
+                    completed_ids |= ok_ids
+                    remaining = [job for job in item["jobs"] if job.turn_id not in ok_ids]
+                    if remaining:
+                        log.warning(
+                            "worker %s 仍有 %d 句未完成（退出码 %s），转串行补跑",
+                            item["speaker"],
+                            len(remaining),
+                            item["proc"].exitcode,
+                        )
+                        finished[item["speaker"]] = remaining
+                running = still_running
+                if progress.path is not None and now - progress.last_write >= cfg.pipeline.heartbeat_sec:
+                    progress.force()
+        except KeyboardInterrupt:
+            for item in running:
+                item["proc"].terminate()
+            raise
 
-        for proc, speaker, shard, jobs in procs:
-            proc.join(timeout=30)
-            shard_items = read_shard_lines([shard])
-            ok_ids = {r.turn_id for r in shard_items if r.qc_status != "failed"}
-            completed |= ok_ids
-            remaining = [job for job in jobs if job.turn_id not in ok_ids]
-            if remaining:
-                log.warning(
-                    "worker %s 仍有 %d 句未完成（退出码 %s），转串行补跑",
-                    speaker,
-                    len(remaining),
-                    proc.exitcode,
-                )
-                failed_speakers[speaker] = remaining
-        return len(completed), failed_speakers
+        return len(completed_ids), finished
 
     # -- run -----------------------------------------------------------
     def run(self, ctx: StageContext) -> dict:
@@ -267,11 +292,18 @@ class TTSStage(Stage):
                     except Exception as exc:  # noqa: BLE001
                         log.warning("多进程合成失败（%s），退回单进程", str(exc)[:200])
                         leftover = groups
-                    # 合并 worker 产物进主清单
+                    # 合并 worker 产物进主清单（即使并行调度异常也先收下已完成的部分）
                     merged = read_shard_lines(shard_paths)
                     for item in merged:
                         fh.write(json.dumps(item.model_dump(mode="json"), ensure_ascii=False) + "\n")
                     fh.flush()
+                    ok_ids = {r.turn_id for r in merged if r.qc_status != "failed"}
+                    if ok_ids:
+                        leftover = {
+                            speaker: [job for job in jobs if job.turn_id not in ok_ids]
+                            for speaker, jobs in leftover.items()
+                        }
+                        leftover = {k: v for k, v in leftover.items() if v}
                     if merged and not leftover:
                         progress.force()
                 else:

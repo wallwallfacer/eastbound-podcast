@@ -1,4 +1,4 @@
-# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.2
+# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.3
 
 > **给实现模型（Coding Agent）的阅读指令**：
 > 本文档是单一事实来源（Single Source of Truth）。请严格遵守本文档定义的文件路径、Pydantic 数据结构、SQLite 表结构、接口签名、Prompt 模板与库调用方式。**禁止擅自引入未声明的外部服务、禁止修改数据契约字段名、禁止实现“非目标范围”内的功能。**
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.3.3 | 2026-12-04 | **S5 提速与音质门禁**：新增 `synthesize_batch`（同一参考音的多句走 mlx-audio `batch_generate`，一次前向摊薄 1.7B 权重的逐 token 读取）与**说话人级并行 worker 进程**（`multiprocessing` spawn，每进程独占一份模型，产物写 `work/tts_shards/<speaker>.jsonl` 由父进程合并去重）；新增配置 `tts.batch_size` / `parallel_workers` / `batch_fallback_to_single` / `worker_stall_timeout_sec` 与 `tts.quality.*`；批失败退化逐句、worker 崩溃/卡死转串行补跑、QC 失败仅重试该句；新增 `utils/quality.py`（基频中位数/IQR + wespeaker 声纹余弦相似度）与 `work/tts_quality.json`，`TTSChunkResult` 增 `speaker_similarity` / `f0_median`；新增 `scripts/bench_tts_speed.py` 真机基准与**采用规则**（提速 ≥1.67× 且 `sim_mean` 下降 ≤0.03 且 `f0_iqr` ≤1.25× 才采纳批处理）。**不更换模型、不修改采样参数、不缩短参考音**。 |
 | 0.3.2 | 2026-12-04 | **字幕优先通道**：`ingest.fetch_subtitles`（默认 `true`）让 S1 在下载音频时用 `--write-subs --write-auto-subs --sub-langs --sub-format json3/vtt/srt/best` 顺带拉源码字幕，字幕落 `work/captions/`（不经 `--convert-subs`，保住 json3 逐词时间戳）；新增 `asr.source = auto\|captions\|whisper` 与 `utils/captions.py`（逐词时间轴去重 → 段 → 统计/门槛），`auto` 下字幕达标就跳过 Whisper，否则回退；**唯一一次 LLM pass**（`prompts/captions_repair.md`）同时做补标点/改明显误听/轻度润色与语义质检（`quality.ok`，过半批次否决则整集回退 Whisper）；确定性门槛（覆盖率/词密度/拉丁字母比）在 LLM 之前跑，不通过不花 token；`--section` 片段按 section 起点平移字幕时间轴；`EpisodeMeta` 增 `captions_path`/`captions_kind`；`download_meta.json` 增 `captions` 块；`dub run/retry --asr` 单次覆盖；Demucs 与背景混音**不变**。 |
 | 0.3.1 | 2026-12-03 | **下载加固**（汲取 `video-download` skill 实战经验）：`YtdlpSource` 下载改走子进程 `sys.executable -m yt_dlp`（可设 `download_timeout_sec` 真超时、可 kill、可清 `.part`、argv 纯函数可单测）；新增反爬凭证 `cookies_from_browser` / `cookies_file`（**默认全关**，`dub add --cookies-from-browser/--cookies` 落库到新列 `episodes.cookies_mode`，Stage 1 优先读 episode 级）；**停止覆盖 UA**（`user_agent: null`，交给 yt-dlp 按平台选择）；下载后硬校验 `validate_download()`（`duration>0`、必须有音轨、整集体积 ≥ `min_media_bytes`、片段时长覆盖率 ≥ `section_duration_ratio_min`）；新增 `work/download_meta.json` 溯源 sidecar；doctor 的 `yt_dlp` 检查改为真实 `--version`，新增「下载凭证」行；失败信息内联三条可操作提示（cookie / 代理 / 升级 yt-dlp）。 |
 | 0.3.0 | 2026-12-02 | **紧凑中文时间轴**：Stage 6 改为「中文独立时间轴」——每句起点 = 上一句结束 + 原英文真实停顿（夹在 `min_turn_gap_sec` 0.20s 与 `max_turn_gap_sec` 1.50s 之间），不再把中文锚定英文起点、不再为凑时间窗补静音/变速（实测同一集静音占比 38% → 7.7%）；**停止产出 MP4**（紧凑轴与原视频必然错位），删除视频渲染/封面画布/`time_stretch` 与 `--no-video`；Stage 5 **删除压缩重译机制**（`compress_turn.md`、`needs_compress`、`compressed_by_llm`）；新增 `work/timeline.json` 与 `utils/timeline.py`，transcript/shownotes/ID3 章节统一改用新时间轴，并删除 LLM 自造的时间戳；`render_video` DB 列降级为遗留列（恒 0），metrics `drift_sec` → `length_ratio`。 |
@@ -283,6 +284,16 @@ tts:
   max_internal_silence_sec: 2.0
   cache_clear_interval: 50           # 每 50 句清理一次 MLX 缓存
   seed: 42                           # 基础随机种子（重试时 +attempt）
+  # —— v0.3.3 提速旋钮（质量参数一律不动）——
+  batch_size: 4                      # 同一说话人一次前向的句数；1 = 关闭批处理
+  parallel_workers: 2                # 说话人级并行进程上限；1 = 单进程
+  batch_fallback_to_single: true     # 批处理抛错时该批退化为逐句
+  worker_stall_timeout_sec: 600      # worker 超过该秒数无新增产物即判卡死并转串行补跑
+  quality:
+    enabled: true                    # 音质客观指标（只告警、不阻断）
+    sample_turns: 40                 # 每个说话人抽样的句数
+    similarity_warn: 0.45            # 单句声纹相似度低于此值记 flag
+    f0_iqr_warn_hz: 30.0             # 说话人内基频 IQR 超过此值记 flag
 
 mastering:
   # --- 中文独立时间轴（v0.3.0）---
@@ -821,6 +832,56 @@ sf.write(str(out_wav_path), audio, samplerate=sr, subtype="PCM_16")
 
 **5.6 `dub probe-tts`（试听保险）**：对每位说话人各渲染 3 句（取该说话人 `text_zh` 最长的 3 个 turn）到 `work/probe/<SPEAKER_ID>_<turn_id>.wav`，不做质检门禁、不进 `tts_manifest.jsonl`，供人工在跑全量 TTS 前确认跨语种克隆声色。
 
+**5.7 提速：同一说话人批处理 + 说话人级并行（v0.3.3）**
+
+> **背景**：`generate()` 一次只合成 1 句时，每生成一个语音 token 都要把 1.7B 权重从显存/内存读一遍（bs=1 受带宽限制），实测 M3 Pro 18GB 约 **22–40s/句**，模型自报 RTF 只有 0.05–0.24。**不改模型、不改 tokenizer、不改采样参数**就能大幅摊薄这份开销。
+
+**(a) 批处理（`synthesize_batch`）**
+
+```python
+# 前置条件：整批必须共用同一个 ref_audio/ref_text（mlx-audio 的硬约束），
+# 因此批处理只能在"同一说话人"内进行。
+for result in model.batch_generate(
+    texts=[item.text for item in items],
+    ref_audio=str(items[0].ref_audio_path),
+    ref_text=items[0].ref_text,
+    lang_code=cfg.tts.lang_code,
+    max_tokens=max(max_tokens_for(item.target_duration) for item in items),
+    stream=False,
+):
+    audios[result.sequence_idx] = np.asarray(result.audio)   # 按序号归位
+```
+
+- 批内每句仍需**逐句 QC**（阈值同 5.2），失败句只对该句换 seed 单句重试，不整批重跑。
+- `tts.batch_size == 1` → 完全不进批处理路径（等价 v0.3.2 行为）。
+- 引擎不支持 `synthesize_batch`（Mock/测试引擎）或整批只有 1 句时，自动走单句路径。
+- 批处理整体抛错且 `tts.batch_fallback_to_single == true` → 该批 `WARN` 后退化为逐句。
+
+**(b) 说话人级并行（worker 进程）**
+
+- `tts.parallel_workers > 1` 且说话人数 > 1 时，按说话人切片，`multiprocessing` **spawn** 起 worker，每个 worker 各自加载模型、合成自己那一份，逐句 append 到 `work/tts_shards/<speaker>.jsonl`。
+- 父进程职责：轮询 shard 行数聚合 `progress.json`（`done` = 各 shard 行数之和）、卡死判定（`tts.worker_stall_timeout_sec` 无新增 → `terminate()`）、进程退出后把 shard 合并进 `tts_manifest.jsonl`（按 `turn_id` 去重，末次为准）并删除 shard。
+- worker 崩溃/被杀/卡死 → 该 worker 未完成的句子由父进程**串行补跑**（`batch_size` 照用），任务状态不受影响。
+- 注入引擎（`TTSStage(engine=...)`，测试与 probe）或 `PODCASTDUB_DISABLE_MP=1` 时**强制单进程**（保证测试不加载真模型）。
+
+**(c) 采用规则（写死在 SPEC，避免拍脑袋）**
+
+`scripts/bench_tts_speed.py` 在同一批句子上跑 `single,b2,b4,b8,par2`，据实测数字决定：
+
+- `tts.batch_size` = 同时满足下列三条的最大批大小，否则 `1`：
+  1. 总墙钟 ≤ `single × 0.6`；
+  2. `sim_mean` ≥ `single_sim - 0.03`；
+  3. `f0_iqr` ≤ `single_iqr × 1.25`。
+- `tts.parallel_workers` = `par2` 满足「总墙钟 ≤ `single × 0.75` 且无 OOM」→ `2`，否则 `1`。
+
+**5.8 音质客观指标（`work/tts_quality.json`，v0.3.3）**
+
+- **声纹相似度**：合成句与 `work/speaker_refs/<speaker>.wav` 分别过 wespeaker（`diarization.embedding_model`）取嵌入，算余弦；`sim_mean` 与 `sim_p10` 按说话人聚合。
+- **基频稳定性**：逐句 `median_f0`（40ms 帧 / 20ms 步长 / 70–300Hz / 归一化自相关，RMS < 0.02 的帧丢弃），按说话人统计 `f0_median` 与 `f0_iqr`（越小越稳）。
+- 抽样 `tts.quality.sample_turns` 句/说话人（均匀间隔）；`tts.quality.enabled == false` 时不产出、也不加载声纹模型。
+- 只告警不阻断：低于 `similarity_warn` 或 IQR 超 `f0_iqr_warn_hz` 时写 `flags`，同时把整块 `quality` 写进 `stage_runs.metrics_json`。
+- 逐句值回填 `TTSChunkResult.speaker_similarity` / `f0_median`（抽样句有值，其余为 `null`）。
+
 ### Stage 6: `s6_mastering.py` — 中文独立时间轴、混音与双语字幕
 
 > **v0.3.0 铁律**：中文语速与英文本来就不同，**中文比英文短是正常的**。禁止把中文句钉在英文起点上、禁止为凑时间窗补静音、禁止为塞进时间窗变速。
@@ -1151,3 +1212,11 @@ pythonpath = ["src"]
 | 40 | 字幕拉丁字母比下限 | `0.55` | `asr.captions_min_latin_ratio` | S2 |
 | 41 | 字幕修复批大小 | `40` 段/次 | `asr.captions_repair_batch` | S2 |
 | 42 | 语义质检否决比 | 过半（`0.5`，代码常量） | `QUALITY_VETO_RATIO` | S2 |
+| 43 | 同说话人批处理大小 | `4` 句/前向（`1` = 关闭） | `tts.batch_size` | S5 |
+| 44 | 说话人级并行进程数 | `2`（`1` = 单进程） | `tts.parallel_workers` | S5 |
+| 45 | 批处理失败退化 | `true` | `tts.batch_fallback_to_single` | S5 |
+| 46 | worker 卡死判定 | `600s` 无新增产物 | `tts.worker_stall_timeout_sec` | S5 |
+| 47 | 音质抽样句数 | `40` 句/说话人 | `tts.quality.sample_turns` | S5 |
+| 48 | 声纹相似度告警线 | `0.45` | `tts.quality.similarity_warn` | S5 |
+| 49 | 基频 IQR 告警线 | `30.0 Hz` | `tts.quality.f0_iqr_warn_hz` | S5 |
+| 50 | 批处理采用门槛 | 提速 `≥1.67×` 且 `sim_mean` 下降 `≤0.03`、`f0_iqr ≤1.25×` | `scripts/bench_tts_speed.py`（代码常量） | S5 |

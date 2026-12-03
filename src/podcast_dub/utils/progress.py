@@ -21,6 +21,11 @@ class ProgressWriter:
         self._last = 0.0
         self._started = time.monotonic()
 
+    @property
+    def last_write(self) -> float:
+        """上次写盘时间（monotonic）；供并行调度器判断是否需要强制刷新。"""
+        return self._last
+
     def set_total(self, total: int) -> None:
         self.total = total
         self.force()

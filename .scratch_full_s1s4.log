@@ -1,1 +1,6 @@
 01:06:03 INFO     === s1_ingest 开始 ===                                        
+01:09:26 INFO     下载完成：raw_media.mp4（64.7 MiB，200.2s，凭证=none）        
+01:09:31 INFO     Stage1 完成：has_video=False 时长=4183.6s                     
+         INFO     === s1_ingest 完成（207.3s）===                               
+         INFO     === s2_asr_diarize 开始 ===                                   
+         INFO     Demucs 运行（device=mps）...                                  
