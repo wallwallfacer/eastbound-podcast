@@ -468,14 +468,22 @@ def clean_work(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
         console.print("[red]仅允许清理 status=completed 的任务[/red]")
         raise typer.Exit(code=2)
     work = cfg.episode_dir(row["workspace_path"]) / "work"
+    # 必须保留重跑/试听所需的小体积文件：参考音（S3 产物）与试听样音。
+    # 删掉它们会让 `dub retry --from s5` 与 `dub probe-tts` 直接失败。
+    keep_dirs = {"speaker_refs", "probe"}
     keep = {"meta.json", "tts_manifest.jsonl", "tts_manifest.json", "progress.json"}
     removed = 0
+    freed = 0
     for path in work.rglob("*.wav"):
-        if path.name in keep:
+        if path.name in keep or keep_dirs & set(path.relative_to(work).parts[:-1]):
             continue
+        freed += path.stat().st_size
         path.unlink(missing_ok=True)
         removed += 1
-    console.print(f"已清理 {removed} 个中间 WAV 文件")
+    console.print(
+        f"已清理 {removed} 个中间 WAV 文件（释放 {freed / 1024 / 1024:.0f} MiB；"
+        "保留 work/speaker_refs 与 work/probe）"
+    )
     db.close()
 
 

@@ -115,7 +115,7 @@ tts:
   cache_clear_interval: 50
   seed: 42
   # 提速旋钮（v0.3.3）：同一说话人批处理 + 说话人级并行进程
-  batch_size: 8
+  batch_size: 16
   parallel_workers: 1
   batch_fallback_to_single: true
   worker_stall_timeout_sec: 600

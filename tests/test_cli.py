@@ -258,3 +258,36 @@ def test_retry_asr_override_sets_source(cli_settings, monkeypatch):
     )
     assert out.exit_code == 0, out.output
     assert captured["source"] == "captions"
+
+
+# --- dub clean-work ------------------------------------------------------
+
+
+def test_clean_work_keeps_refs_and_probe(cli_settings):
+    """clean-work 只删大体积中间 WAV，必须保留参考音与试听样音（否则 retry s5 / probe-tts 会崩）。"""
+    eid = "20260101_clean_cccccc"
+    ws = _seed(cli_settings, eid, status="completed")
+    work = ws / "work"
+    (work / "tts").mkdir()
+    (work / "tts" / "1.wav").write_bytes(b"RIFF" + b"\0" * 64)
+    (work / "speaker_refs").mkdir()
+    (work / "speaker_refs" / "SPEAKER_00.wav").write_bytes(b"RIFFrefs")
+    (work / "probe").mkdir()
+    (work / "probe" / "SPEAKER_00_1.wav").write_bytes(b"RIFFprobe")
+    (work / "tts_manifest.jsonl").write_text("{}", encoding="utf-8")
+
+    out = RUNNER.invoke(app, ["clean-work", eid], **WIDE)
+    assert out.exit_code == 0, out.output
+
+    assert not (work / "tts" / "1.wav").exists()
+    assert not (work / "audio_16k_mono.wav").exists()
+    assert (work / "speaker_refs" / "SPEAKER_00.wav").exists()
+    assert (work / "probe" / "SPEAKER_00_1.wav").exists()
+    assert (work / "tts_manifest.jsonl").exists()
+
+
+def test_clean_work_rejects_non_completed(cli_settings):
+    eid = "20260101_clean_dddddd"
+    _seed(cli_settings, eid, status="running")
+    out = RUNNER.invoke(app, ["clean-work", eid], **WIDE)
+    assert out.exit_code == 2
