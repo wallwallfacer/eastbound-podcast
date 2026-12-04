@@ -481,7 +481,6 @@ class TTSStage(Stage):
                     written += self._run_inprocess(ctx, leftover, refs, on_result, progress, cast)
 
         self._merge_manifest(ctx, done, jsonl, shard_paths)
-        self._snapshot(ctx, read_manifest_all(ctx.work / "tts_manifest.jsonl"))
 
         results = read_manifest_all(ctx.work / "tts_manifest.jsonl")
         mode = f"batch{cfg.tts.batch_size}" if cfg.tts.batch_size > 1 else "single"
@@ -495,6 +494,9 @@ class TTSStage(Stage):
             mode=mode,
             native=cfg.tts.voice_mode == "native",
         )
+        # 质检会给抽中的句子写回 speaker_similarity / f0_median，必须在质检之后落盘，
+        # 否则「哪几句相似度低」永远查不到（只能看到汇总里的 sim_low 计数）
+        self._snapshot(ctx, results)
 
         rtf_values = [r.rtf for r in results.values() if r.rtf is not None]
         peaks = [r.peak_memory_mb for r in results.values() if r.peak_memory_mb is not None]
