@@ -7,3 +7,7 @@ db/
 .env
 .pytest_cache/
 .pi/
+.scratch*/
+.scratch*.log
+.scratch_*
+.trees/
