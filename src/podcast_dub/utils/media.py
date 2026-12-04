@@ -216,7 +216,7 @@ def decode_audio(path: str | Path, sample_rate: int = 16000, ffmpeg_path: str = 
             mono = data.mean(axis=1)
             if sr == sample_rate:
                 return mono.astype(np.float32)
-            return resample_linear(mono, sr, sample_rate)
+            return resample_audio(mono, sr, sample_rate)
         except Exception:
             pass
     with tempfile.TemporaryDirectory() as td:
@@ -226,12 +226,54 @@ def decode_audio(path: str | Path, sample_rate: int = 16000, ffmpeg_path: str = 
         return data.mean(axis=1).astype(np.float32)
 
 
+def resample_audio(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
+    """多相抗混叠重采样（scipy `resample_poly`，线性相位 FIR）。
+
+    v0.4.0 起所有正式路径（S2 参考音 / S3 参考音 / S6 上混到 44.1k）都用它：
+    `np.interp` 线性插值既不抗混叠（44.1k→24k 会把 12kHz 以上折回可听频段，
+    产生「金属味」）又会在上采样时留下阶梯（24k→44.1k 的谐波镜像）。
+    """
+    arr = np.asarray(x, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or sr_in <= 0 or sr_out <= 0 or int(sr_in) == int(sr_out):
+        return arr
+    from scipy.signal import resample_poly
+
+    g = math.gcd(int(sr_in), int(sr_out))
+    out = resample_poly(arr, int(sr_out) // g, int(sr_in) // g)
+    return np.asarray(out, dtype=np.float32)
+
+
 def resample_linear(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
+    """线性插值重采样（保留给极少数需要「最快、最糙」的旁路，正式链路一律用 resample_audio）。"""
     if sr_in == sr_out or x.size == 0:
         return x.astype(np.float32)
     n_out = int(round(len(x) * sr_out / sr_in))
     idx = np.linspace(0, len(x) - 1, n_out, dtype=np.float64)
     return np.interp(idx, np.arange(len(x)), x).astype(np.float32)
+
+
+def read_wav_sample(path: str | Path, max_seconds: float = 180.0) -> tuple[np.ndarray, int]:
+    """读取有限长度的音频样本（长文件取 4 个等距窗口），供底噪/能量评估用。
+
+    整集 1 小时的 44.1kHz 单声道 float32 有 635MB，全量读进内存只为估一个 dB
+    不值得；这里最多读 `max_seconds` 秒。
+    """
+    import soundfile as sf
+
+    with sf.SoundFile(str(path)) as handle:
+        sr = int(handle.samplerate)
+        total = int(handle.frames)
+        want = int(max_seconds * sr)
+        if total <= want:
+            data = handle.read(dtype="float32", always_2d=True)
+        else:
+            per = max(1, want // 4)
+            chunks = []
+            for i in range(4):
+                handle.seek(int(i * (total - per) / 3))
+                chunks.append(handle.read(per, dtype="float32", always_2d=True))
+            data = np.concatenate(chunks, axis=0)
+    return data.mean(axis=1).astype(np.float32), sr
 
 
 def read_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
@@ -267,6 +309,89 @@ def peak_db(x: np.ndarray) -> float:
     if x.size == 0:
         return -120.0
     return 20.0 * math.log10(max(float(np.max(np.abs(x))), 1e-8))
+
+
+def _frame_rms_db(x: np.ndarray, sr: int, frame_sec: float = 0.02) -> np.ndarray:
+    """按 20ms 帧计算逐帧 RMS(dB)；不足一帧时退化为整段 RMS。"""
+    frame = max(1, int(sr * frame_sec))
+    n = len(x) // frame
+    if n == 0:
+        return np.asarray([rms_db(x)], dtype=np.float64)
+    frames = x[: n * frame].astype(np.float64).reshape(n, frame)
+    return 20 * np.log10(np.maximum(np.sqrt(np.mean(frames**2, axis=1)), 1e-8))
+
+
+def active_rms_db(x: np.ndarray, sr: int, threshold_db: float = -45.0) -> float:
+    """只统计有声帧的能量均方值（dB）——用于跨说话人响度对齐。
+
+    整段 RMS 会被句间静音拉低（长停顿的句子看起来「更轻」），
+    按有声帧计算才能对齐说话人真实音量。
+    """
+    audio = np.asarray(x, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        return -120.0
+    frames = _frame_rms_db(audio, sr)
+    voiced = frames[frames > threshold_db]
+    if voiced.size == 0:
+        return rms_db(audio)
+    return float(10.0 * np.log10(np.mean(np.power(10.0, voiced / 10.0))))
+
+
+def estimate_noise_floor_db(x: np.ndarray, sr: int) -> float:
+    """静音底噪估计：取能量最低的 15% 帧的中位 RMS(dB)。
+
+    用于 S2 判断「干净棚录播客」——干净人声的底噪通常 < -50dB，
+    含音乐的成品节目底噪普遍 > -30dB。
+    """
+    audio = np.asarray(x, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        return -120.0
+    frames = _frame_rms_db(audio, sr)
+    if frames.size == 0:
+        return rms_db(audio)
+    k = max(1, int(round(frames.size * 0.15)))
+    lowest = np.sort(frames)[:k]
+    return float(np.median(lowest))
+
+
+def trim_edge_silence(
+    x: np.ndarray,
+    sr: int,
+    threshold_db: float = -45.0,
+    pad_ms: float = 30.0,
+) -> np.ndarray:
+    """裁掉首尾死寂静音，保留 `pad_ms` 自然气息（TTS 产物前后常带 0.3-0.8s 空响）。"""
+    audio = np.asarray(x, dtype=np.float32).reshape(-1)
+    if audio.size == 0:
+        return audio
+    frames = _frame_rms_db(audio, sr)
+    voiced = np.flatnonzero(frames > threshold_db)
+    if voiced.size == 0:
+        return audio  # 全静音：交给 QC 判 silent，这里不改长度
+    frame = max(1, int(sr * 0.02))
+    pad = int(sr * pad_ms / 1000.0)
+    start = max(0, int(voiced[0]) * frame - pad)
+    end = min(audio.size, (int(voiced[-1]) + 1) * frame + pad)
+    return audio[start:end]
+
+
+def apply_fade(
+    x: np.ndarray,
+    sr: int,
+    fade_in_ms: float = 10.0,
+    fade_out_ms: float = 15.0,
+) -> np.ndarray:
+    """余弦无关的线性短淡入淡出，消除拼接处的波形跳变（咔嗒声）。"""
+    audio = np.array(x, dtype=np.float32, copy=True).reshape(-1)
+    if audio.size == 0:
+        return audio
+    n_in = min(audio.size // 2, int(sr * fade_in_ms / 1000.0))
+    n_out = min(audio.size // 2, int(sr * fade_out_ms / 1000.0))
+    if n_in > 0:
+        audio[:n_in] *= np.linspace(0.0, 1.0, n_in, dtype=np.float32)
+    if n_out > 0:
+        audio[-n_out:] *= np.linspace(1.0, 0.0, n_out, dtype=np.float32)
+    return audio
 
 
 def effective_speech_sec(x: np.ndarray, sr: int, threshold_db: float = -45.0) -> float:

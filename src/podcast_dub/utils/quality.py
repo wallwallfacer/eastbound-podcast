@@ -136,8 +136,13 @@ def evaluate_tts_quality(
     *,
     mode: str,
     embedder: _SpeakerEmbedder | None = None,
+    native: bool = False,
 ) -> dict:
-    """对抽样句计算声纹相似度与基频统计，写 work/tts_quality.json（失败不抛出）。"""
+    """对抽样句计算声纹相似度与基频统计，写 work/tts_quality.json（失败不抛出）。
+
+    `native=True`（无参考音、用内置中文音色）时不再拿「英文原声」当相似度基准，
+    改以 `self_sim_mean`（抽样句两两质心的余弦）作为音色漂移门禁。
+    """
     qcfg = cfg.tts.quality
     out_path = work / "tts_quality.json"
     if not qcfg.enabled:
@@ -158,15 +163,15 @@ def evaluate_tts_quality(
             ids = _sample_ids([r.turn_id for r in items], qcfg.sample_turns)
             picked = [r for r in items if r.turn_id in set(ids)]
             ref = refs.get(speaker)
-            ref_audio = None
-            ref_sr = 24000
             ref_embed = None
             if ref is not None and Path(ref.ref_audio_path).exists():
                 ref_audio, ref_sr = read_wav_mono(ref.ref_audio_path)
                 ref_embed = embedder.embed(ref_audio, ref_sr)
 
             sims: list[float] = []
+            self_sims: list[float] = []
             f0s: list[float] = []
+            embeddings: list[np.ndarray] = []
             for item in picked:
                 path = Path(item.wav_path)
                 if not path.exists():
@@ -176,12 +181,19 @@ def evaluate_tts_quality(
                 if f0 is not None:
                     f0s.append(f0)
                     item.f0_median = round(f0, 2)
-                if ref_embed is not None:
-                    emb = embedder.embed(audio, sr)
-                    if emb is not None:
-                        sim = cosine(ref_embed, emb)
-                        sims.append(sim)
-                        item.speaker_similarity = round(sim, 4)
+                emb = embedder.embed(audio, sr)
+                if emb is None:
+                    continue
+                embeddings.append(np.asarray(emb, dtype=np.float64).reshape(-1))
+                if ref_embed is not None and not native:
+                    sim = cosine(ref_embed, emb)
+                    sims.append(sim)
+                    item.speaker_similarity = round(sim, 4)
+
+            # 自相似：每个抽样句与「本说话人嵌入质心」的余弦 —— 衡量整集音色漂移
+            if len(embeddings) >= 2:
+                centroid = np.mean(np.stack(embeddings), axis=0)
+                self_sims = [cosine(centroid, emb) for emb in embeddings]
 
             entry: dict = {"n": len(picked)}
             if sims:
@@ -190,6 +202,11 @@ def evaluate_tts_quality(
                 entry["sim_p10"] = round(float(np.percentile(arr, 10)), 4)
                 if float(arr.min()) < qcfg.similarity_warn:
                     flags.append(f"sim_low:{speaker}:{int((arr < qcfg.similarity_warn).sum())}")
+            if self_sims:
+                arr_self = np.asarray(self_sims)
+                entry["self_sim_mean"] = round(float(arr_self.mean()), 4)
+                if native and float(arr_self.mean()) < qcfg.self_similarity_warn:
+                    flags.append(f"self_sim_low:{speaker}:{entry['self_sim_mean']}")
             if f0s:
                 entry["f0_median"] = round(float(np.median(f0s)), 2)
                 entry["f0_iqr"] = round(iqr(f0s), 2)
@@ -197,10 +214,12 @@ def evaluate_tts_quality(
                     flags.append(f"f0_iqr_high:{speaker}:{entry['f0_iqr']}")
             summary[speaker] = entry
 
-        payload = {"mode": mode, "per_speaker": summary, "flags": flags}
+        payload = {"mode": mode, "native": native, "per_speaker": summary, "flags": flags}
         out_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(out_path, payload)
         log.info("音质指标(%s)：%s", mode, json.dumps(summary, ensure_ascii=False))
+        if flags:
+            log.warning("音质告警：%s", ", ".join(flags))
         return payload
     except Exception as exc:  # noqa: BLE001
         log.warning("音质指标计算失败（不影响主流程）：%s", str(exc)[:200])

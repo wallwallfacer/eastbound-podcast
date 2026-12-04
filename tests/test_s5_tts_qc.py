@@ -115,7 +115,8 @@ def test_qwen3_engine_kwargs_and_wav(cfg, tmp_path):
     kwargs = engine.model.kwargs
     assert kwargs["lang_code"] == "Chinese"
     assert "speed" not in kwargs
-    assert "voice" not in kwargs
+    # v0.4.0 默认 native（CustomVoice）：不传 ref_audio，改用内置中文音色
+    assert kwargs.get("voice")
     data, sr = sf.read(str(out))
     assert sr == 24000
     assert abs(result.actual_duration - 0.2) < 0.01
@@ -193,3 +194,264 @@ def test_probe_tts_does_not_touch_manifest(make_ctx):
     assert not (ctx.work / "tts_manifest.jsonl").exists()
     for path in produced:
         assert path.exists()
+
+
+# ================= v0.4.0：多引擎 / 多模式 TTS =================
+import pytest
+
+
+class FakeGenResult:
+    def __init__(self, samples=4800, sr=24000, token_count=12, seq=0):
+        self.audio = np.zeros(samples, dtype=np.float32) + 0.1
+        self.sample_rate = sr
+        self.real_time_factor = 0.5
+        self.peak_memory_usage = 1024 * 1024 * 10
+        self.token_count = token_count
+        self.sequence_idx = seq
+
+
+class FakeQwenModel:
+    """记录 generate / batch_generate 的入参，可注入「批内截断」。"""
+
+    sample_rate = 24000
+
+    def __init__(self, batch_token_count=None):
+        self.single: list[dict] = []
+        self.batch: list[dict] = []
+        self.batch_token_count = batch_token_count
+
+    def generate(self, **kwargs):
+        self.single.append(kwargs)
+        yield FakeGenResult()
+
+    def batch_generate(self, **kwargs):
+        self.batch.append(kwargs)
+        for idx in range(len(kwargs["texts"])):
+            yield FakeGenResult(seq=idx, token_count=self.batch_token_count or 12)
+
+
+def _engine(cfg, mode, clone_mode="xvector", model=None, work=None):
+    from podcast_dub.engines.qwen3_mlx_tts import Qwen3MlxTTSEngine
+
+    engine = Qwen3MlxTTSEngine(cfg, voice_mode=mode, clone_mode=clone_mode)
+    engine.model = model if model is not None else FakeQwenModel()
+    return engine
+
+
+def test_native_mode_uses_custom_voice_and_explicit_sampling(cfg, tmp_path):
+    engine = _engine(cfg, "native")
+    out = tmp_path / "a.wav"
+    engine.synthesize(
+        "你好世界", tmp_path / "ref.wav", "ref text", out, 2.0, voice="Uncle_Fu", instruct="沉稳清晰"
+    )
+    kwargs = engine.model.single[-1]
+    assert kwargs["voice"] == "Uncle_Fu"
+    assert kwargs["instruct"] == "沉稳清晰"
+    assert "ref_audio" not in kwargs
+    assert "ref_text" not in kwargs
+    # 显式采样参数：不再依赖模型 generation_config（默认 0.9/50）
+    assert kwargs["temperature"] == cfg.tts.temperature
+    assert kwargs["top_k"] == cfg.tts.top_k
+    assert kwargs["top_p"] == cfg.tts.top_p
+    assert kwargs["repetition_penalty"] == pytest.approx(1.05)
+    assert engine.supports_batch is True
+
+
+def test_clone_xvector_passes_ref_without_text(cfg, tmp_path):
+    """xvector：只给声纹、不给参考文本 —— 避开 ICL 英文韵律与库内 1.5 惩罚。"""
+    engine = _engine(cfg, "clone", "xvector")
+    ref = tmp_path / "ref.wav"
+    engine.synthesize("你好世界", ref, "ref text", tmp_path / "a.wav", 2.0, voice="Serena")
+    kwargs = engine.model.single[-1]
+    assert kwargs["ref_audio"] == str(ref)
+    assert kwargs["ref_text"] is None
+    assert "voice" not in kwargs
+    assert "instruct" not in kwargs
+    assert engine.supports_batch is False
+    # CustomVoice 模型没有 xvector 克隆路径 → 必须自动切 Base 模型
+    assert engine.model_id == cfg.tts.clone_model_id
+
+
+def test_clone_icl_passes_ref_text_and_batches(cfg, tmp_path):
+    engine = _engine(cfg, "clone", "icl")
+    ref = tmp_path / "ref.wav"
+    engine.synthesize("你好世界", ref, "ref text", tmp_path / "a.wav", 2.0)
+    kwargs = engine.model.single[-1]
+    assert kwargs["ref_audio"] == str(ref)
+    assert kwargs["ref_text"] == "ref text"
+    assert engine.supports_batch is True
+
+
+def test_native_batch_passes_voices_and_instructs(cfg, tmp_path):
+    from podcast_dub.interfaces.tts import TTSItem
+
+    engine = _engine(cfg, "native")
+    items = [
+        TTSItem(
+            turn_id=i,
+            text=f"第{i}句",
+            out_wav_path=tmp_path / f"{i}.wav",
+            target_duration=2.0,
+            voice="Uncle_Fu",
+            instruct="沉稳清晰",
+        )
+        for i in range(2)
+    ]
+    results = engine.synthesize_batch(items)
+    batch = engine.model.batch[-1]
+    assert batch["texts"] == ["第0句", "第1句"]
+    assert batch["voices"] == ["Uncle_Fu", "Uncle_Fu"]
+    assert batch["instructs"] == ["沉稳清晰", "沉稳清晰"]
+    assert batch["repetition_penalty"] == pytest.approx(1.05)
+    assert "ref_audio" not in batch
+    assert [r.turn_id for r in results] == [-1, -1]
+    assert all((tmp_path / f"{i}.wav").exists() for i in range(2))
+
+
+def test_clone_xvector_batch_falls_back_to_singles(cfg, tmp_path):
+    from podcast_dub.interfaces.tts import TTSItem
+
+    engine = _engine(cfg, "clone", "xvector")
+    ref = tmp_path / "ref.wav"
+    items = [
+        TTSItem(
+            turn_id=i,
+            text=f"第{i}句",
+            ref_audio_path=ref,
+            ref_text="ref text",
+            out_wav_path=tmp_path / f"{i}.wav",
+            target_duration=2.0,
+        )
+        for i in range(2)
+    ]
+    results = engine.synthesize_batch(items)
+    assert engine.model.batch == []  # 库内不允许 ref_audio 无 ref_text 的批处理
+    assert len(engine.model.single) == 2
+    assert len(results) == 2
+
+
+def test_clone_icl_batch_truncation_falls_back_to_singles(cfg, tmp_path):
+    from podcast_dub.interfaces.tts import TTSItem
+
+    # max_tokens 由目标时长决定：命中 token 上限即视为被截断
+    model = FakeQwenModel(batch_token_count=10_000)
+    engine = _engine(cfg, "clone", "icl", model=model)
+    ref = tmp_path / "ref.wav"
+    items = [
+        TTSItem(
+            turn_id=i,
+            text=f"第{i}句",
+            ref_audio_path=ref,
+            ref_text="ref text",
+            out_wav_path=tmp_path / f"{i}.wav",
+            target_duration=2.0,
+        )
+        for i in range(2)
+    ]
+    results = engine.synthesize_batch(items)
+    assert len(model.batch) == 1  # 先试批处理
+    assert len(model.single) == 2  # 发现截断 → 逐句重跑
+    assert len(results) == 2
+    assert all((tmp_path / f"{i}.wav").exists() for i in range(2))
+
+
+# ------------------- VoxCPM2 -------------------
+class FakeVoxModel:
+    sample_rate = 48000
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def generate(self, **kwargs):
+        self.calls.append(kwargs)
+        yield FakeGenResult(samples=4800, sr=48000)
+
+
+def test_voxcpm2_native_designs_anchor_then_locks_voice(cfg, tmp_path):
+    from podcast_dub.engines.voxcpm2_mlx_tts import VoxCPM2MlxTTSEngine
+
+    cfg.tts.engine = "voxcpm2"
+    cfg.tts.voice_mode = "native"
+    engine = VoxCPM2MlxTTSEngine(cfg, work_dir=tmp_path)
+    model = FakeVoxModel()
+    engine.model = model
+
+    kwargs = dict(
+        ref_audio_path=tmp_path / "ref.wav",
+        ref_text="ref text",
+        target_duration=2.0,
+        voice="male_1",
+    )
+    engine.synthesize("第一句", out_wav_path=tmp_path / "1.wav", **kwargs)
+    # 首次：用 instruct 合成锚点音
+    anchor = tmp_path / "speaker_refs" / "male_1_anchor_zh.wav"
+    assert anchor.exists()
+    assert model.calls[0]["instruct"] == cfg.tts.voxcpm2_voice_descriptions["male_1"]
+    assert model.calls[0]["text"] == cfg.tts.voxcpm2_anchor_text
+    # 第二次调用同一说话人：锚点复用（不再生成）
+    engine.synthesize("第二句", out_wav_path=tmp_path / "2.wav", **kwargs)
+    assert len(model.calls) == 3
+    assert model.calls[1]["ref_audio"] == str(anchor)
+    assert model.calls[1]["text"] == "第一句"
+    assert "instruct" not in model.calls[1]
+    assert model.calls[2]["ref_audio"] == str(anchor)
+
+    data, sr = sf.read(str(tmp_path / "1.wav"))
+    assert sr == 48000
+
+
+def test_voxcpm2_clone_uses_s3_reference(cfg, tmp_path):
+    from podcast_dub.engines.voxcpm2_mlx_tts import VoxCPM2MlxTTSEngine
+
+    cfg.tts.engine = "voxcpm2"
+    cfg.tts.voice_mode = "clone"
+    engine = VoxCPM2MlxTTSEngine(cfg, work_dir=tmp_path)
+    model = FakeVoxModel()
+    engine.model = model
+    ref = tmp_path / "ref.wav"
+    engine.synthesize("一句话", ref, "ref text", tmp_path / "1.wav", 2.0)
+    assert model.calls[0]["ref_audio"] == str(ref)
+    assert "instruct" not in model.calls[0]
+    assert not (tmp_path / "speaker_refs").exists()
+
+
+def test_create_tts_engine_routes_by_engine(cfg, tmp_path):
+    from podcast_dub.engines import create_tts_engine
+    from podcast_dub.engines.qwen3_mlx_tts import Qwen3MlxTTSEngine
+    from podcast_dub.engines.voxcpm2_mlx_tts import VoxCPM2MlxTTSEngine
+
+    cfg.tts.engine = "qwen3_mlx"
+    assert isinstance(create_tts_engine(cfg, work_dir=tmp_path), Qwen3MlxTTSEngine)
+    cfg.tts.engine = "voxcpm2"
+    assert isinstance(create_tts_engine(cfg, work_dir=tmp_path), VoxCPM2MlxTTSEngine)
+
+
+def test_call_synthesize_skips_unsupported_kwargs(tmp_path):
+    """旧引擎（不声明 voice/instruct）不能被新参数打崩。"""
+    from podcast_dub.engines.tts_batch_runner import call_synthesize
+
+    class OldEngine:
+        def __init__(self):
+            self.kwargs = None
+
+        def synthesize(self, text, ref_audio_path, ref_text, out_wav_path, target_duration, seed=42):
+            self.kwargs = {"text": text}
+            from podcast_dub.models import TTSChunkResult
+
+            return TTSChunkResult(
+                turn_id=-1, speaker="", wav_path=str(out_wav_path), actual_duration=1.0,
+                target_duration=target_duration, sample_rate=24000,
+            )
+
+    engine = OldEngine()
+    call_synthesize(
+        engine,
+        text="你好",
+        ref_audio_path=tmp_path / "r.wav",
+        ref_text="x",
+        out_wav_path=tmp_path / "o.wav",
+        target_duration=1.0,
+        voice="Uncle_Fu",
+        instruct="沉稳",
+    )
+    assert engine.kwargs == {"text": "你好"}

@@ -28,9 +28,11 @@ from ..utils.io import atomic_write_json, parse_section
 from ..utils.media import (
     decode_audio,
     effective_speech_sec,
+    estimate_noise_floor_db,
     extract_wav,
     read_wav_mono,
-    resample_linear,
+    read_wav_sample,
+    resample_audio,
 )
 from ..utils.memory import release_memory
 from ..utils.progress import ProgressWriter
@@ -340,6 +342,63 @@ def run_demucs(cfg: Settings, src_wav: Path, out_dir: Path, progress: ProgressWr
 
 
 # --------------------------------------------------------------------------
+# 分离门控（v0.4.0）：干净纯人声播客跳过 Demucs
+
+
+def decide_separation(cfg: Settings, wav_16k: Path) -> tuple[bool, float | None]:
+    """返回 (是否跑 Demucs, 底噪 dB)。auto 模式下用底噪判断是否为干净纯人声。"""
+    mode = cfg.separation.effective_mode
+    if mode == "off":
+        return False, None
+    if mode == "always":
+        return True, None
+    if not wav_16k.exists():
+        return True, None
+    audio, sr = read_wav_sample(wav_16k)
+    floor = estimate_noise_floor_db(audio, sr)
+    # 底噪高于阈值 = 有持续背景（音乐/噪底）→ 需要分离
+    return floor >= cfg.separation.clean_floor_db, floor
+
+
+def prepare_vocals(cfg: Settings, work: Path, progress: ProgressWriter | None = None) -> dict:
+    """S2 的分离步骤：门控 -> (Demucs | 无损下混) -> 统一的 vocals/bg 产物。
+
+    无论走哪条路径，下游都只需要 `audio_vocals.wav` / `audio_vocals_16k.wav` /
+    `audio_bg.wav`（后两者可能不存在），`_asr_input` 与 S3 据此自动选源。
+    """
+    mode = cfg.separation.effective_mode
+    src = work / "audio_44k_stereo.wav"
+    metrics: dict = {
+        "separation_mode": mode,
+        "separation_skipped": mode == "off",
+        "noise_floor_db": None,
+    }
+    if mode == "off":
+        return metrics
+
+    should, floor = decide_separation(cfg, work / "audio_16k_mono.wav")
+    if floor is not None:
+        metrics["noise_floor_db"] = round(floor, 2)
+    if not should:
+        log.info(
+            "底噪 %.1fdB < %.1fdB：判定为干净人声，跳过 Demucs（避免声底发虚与英文串音）",
+            floor if floor is not None else -120.0,
+            cfg.separation.clean_floor_db,
+        )
+        extract_wav(src, work / "audio_vocals.wav", 44100, 1, cfg.tools.ffmpeg_path)
+        metrics["separation_skipped"] = True
+        return metrics
+
+    vocals, background = run_demucs(cfg, src, work / "demucs", progress)
+    extract_wav(vocals, work / "audio_vocals.wav", 44100, 1, cfg.tools.ffmpeg_path)
+    if background is not None:
+        extract_wav(background, work / "audio_bg.wav", 44100, 2, cfg.tools.ffmpeg_path)
+    extract_wav(vocals, work / "audio_vocals_16k.wav", 16000, 1, cfg.tools.ffmpeg_path)
+    metrics["separation_skipped"] = False
+    return metrics
+
+
+# --------------------------------------------------------------------------
 # 声纹嵌入与说话人分离
 # --------------------------------------------------------------------------
 class EmbeddingDiarizer:
@@ -370,7 +429,7 @@ class EmbeddingDiarizer:
 
         inference = self._load()
         if sample_rate != 16000:
-            audio = resample_linear(audio, sample_rate, 16000)
+            audio = resample_audio(audio, sample_rate, 16000)
         max_samples = 16000 * 8
         if len(audio) > max_samples:
             start = max(0, (len(audio) - max_samples) // 2)
@@ -440,8 +499,9 @@ class AsrDiarizeStage(Stage):
 
     # -- ASR -----------------------------------------------------------
     def _asr_input(self, ctx: StageContext) -> Path:
-        if ctx.cfg.separation.enabled and (ctx.work / "audio_vocals_16k.wav").exists():
-            return ctx.work / "audio_vocals_16k.wav"
+        vocals = ctx.work / "audio_vocals_16k.wav"
+        if vocals.exists():
+            return vocals
         return ctx.work / "audio_16k_mono.wav"
 
     # -- 字幕通道（v0.3.2）-----------------------------------------------
@@ -828,15 +888,11 @@ class AsrDiarizeStage(Stage):
         cfg = ctx.cfg
         ctx.work.mkdir(parents=True, exist_ok=True)
 
-        if cfg.separation.enabled:
-            vocals, background = run_demucs(cfg, ctx.work / "audio_44k_stereo.wav", ctx.work / "demucs")
-            extract_wav(vocals, ctx.work / "audio_vocals.wav", 44100, 1, cfg.tools.ffmpeg_path)
-            if background is not None:
-                extract_wav(background, ctx.work / "audio_bg.wav", 44100, 2, cfg.tools.ffmpeg_path)
-            extract_wav(vocals, ctx.work / "audio_vocals_16k.wav", 16000, 1, cfg.tools.ffmpeg_path)
+        if ctx.cfg.separation.effective_mode != "off":
+            ctx.extras["separation"] = prepare_vocals(ctx.cfg, ctx.work)
             release_memory()
         else:
-            log.info("separation.enabled=false：跳过 Demucs，ASR 与参考音使用 audio_16k_mono.wav")
+            log.info("separation.mode=off：跳过 Demucs，ASR 与参考音使用 audio_16k_mono.wav")
 
         segments = self._transcribe(ctx)
 
@@ -869,6 +925,7 @@ class AsrDiarizeStage(Stage):
             "device": transcript.diarize_device,
             "asr_source": ctx.extras.get("asr_source", "whisper"),
             "asr_elapsed_sec": ctx.extras.get("asr_elapsed_sec"),
+            **(ctx.extras.get("separation") or {}),
             "captions": {
                 key: value
                 for key, value in (ctx.extras.get("captions_stats") or {}).items()

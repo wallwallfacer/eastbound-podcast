@@ -320,8 +320,17 @@ def status(episode_id: str = typer.Argument(..., metavar="EPISODE_ID")):
 def probe_tts_cmd(
     id: str = typer.Option(..., "--id", help="episode_id"),
     turns_per_speaker: int = typer.Option(3, "--turns-per-speaker"),
+    modes: str | None = typer.Option(
+        None,
+        "--modes",
+        help="逗号分隔的路线，例如 native,xvector,voxcpm2（默认用 settings 里的配置）",
+    ),
 ):
-    """为每位说话人渲染试听样音（不写清单、不做质检门禁）。"""
+    """为每位说话人渲染试听样音（不写清单、不做质检门禁）。
+
+    传 `--modes native,xvector,voxcpm2` 时，同一批句子分别用每条路线渲染到
+    `work/probe/<mode>/`，并打印耗时/RTF 对比表，便于盲听验收。
+    """
     setup_logging()
     cfg = load_settings()
     db = Database(cfg.db_path)
@@ -331,14 +340,39 @@ def probe_tts_cmd(
         raise typer.Exit(code=1)
     from .pipeline import build_context
     from .stages.base import load_meta
-    from .stages.s5_tts import probe_tts
+    from .stages.s5_tts import PROBE_MODES, probe_tts, probe_tts_modes
 
     episode_dir = cfg.episode_dir(row["workspace_path"])
     meta = load_meta(episode_dir)
     ctx = build_context(cfg, db, meta, row["workspace_path"], logging.getLogger("probe"))
-    produced = probe_tts(ctx, turns_per_speaker)
-    for path in produced:
-        console.print(str(path))
+    if modes:
+        wanted = [m.strip() for m in modes.split(",") if m.strip()]
+        unknown = [m for m in wanted if m not in PROBE_MODES]
+        if unknown:
+            console.print(f"[red]未知模式：{', '.join(unknown)}[/red]（可选：{', '.join(PROBE_MODES)}）")
+            db.close()
+            raise typer.Exit(code=2)
+        runs = probe_tts_modes(ctx, wanted, turns_per_speaker)
+        table = Table(title=f"{id} 试听对比")
+        for column in ("mode", "files", "load(s)", "synth(s)", "audio(s)", "rtf"):
+            table.add_column(column)
+        for run in runs:
+            table.add_row(
+                run.mode,
+                str(len(run.files)),
+                f"{run.load_sec:.1f}",
+                f"{run.elapsed_sec:.1f}",
+                f"{run.audio_sec:.1f}",
+                f"{run.rtf_avg:.2f}" if run.rtf_avg is not None else "-",
+            )
+        console.print(table)
+        for run in runs:
+            for path in run.files:
+                console.print(f"[{run.mode}] {path}")
+    else:
+        produced = probe_tts(ctx, turns_per_speaker)
+        for path in produced:
+            console.print(str(path))
     db.close()
 
 

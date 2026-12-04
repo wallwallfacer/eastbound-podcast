@@ -160,8 +160,9 @@ def check_deep(cfg: Settings) -> CheckResult:
     try:
         from mlx_audio.tts.utils import load_model
 
-        model = load_model(cfg.tts.model_id)
-        del model
+        for model_id in cfg.tts.active_model_ids:
+            model = load_model(model_id)
+            del model
         from .utils.memory import release_memory
 
         release_memory()

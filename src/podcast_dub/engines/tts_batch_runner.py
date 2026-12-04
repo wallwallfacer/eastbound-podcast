@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import inspect
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -18,9 +19,46 @@ from typing import Callable, Iterable, Sequence
 from ..config import Settings
 from ..interfaces.tts import TTSItem
 from ..models import TTSChunkResult
-from .qwen3_mlx_tts import Qwen3MlxTTSEngine, max_tokens_for
+from . import create_tts_engine
+from .qwen3_mlx_tts import max_tokens_for
 
 log = logging.getLogger(__name__)
+
+_ACCEPTS_CACHE: dict[tuple[type, str], bool] = {}
+
+
+def engine_accepts(engine, name: str) -> bool:
+    """引擎的 `synthesize` 是否接受某个可选关键字（voice / instruct）。
+
+    v0.4.0 新增了 `voice`/`instruct`，但旧引擎（包括所有测试里的 MockEngine）
+    并不声明它们——调用层在这里按签名探测，避免一刀切地多传参数把旧引擎打崩。
+    """
+    key = (type(engine), name)
+    if key not in _ACCEPTS_CACHE:
+        try:
+            params = inspect.signature(engine.synthesize).parameters
+            accepts = name in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):  # pragma: no cover - C 扩展/无法反射
+            accepts = True
+        _ACCEPTS_CACHE[key] = accepts
+    return _ACCEPTS_CACHE[key]
+
+
+def call_synthesize(
+    engine,
+    *,
+    voice: str | None = None,
+    instruct: str | None = None,
+    **kwargs,
+) -> TTSChunkResult:
+    """统一入口：只在非空且引擎支持时传 `voice`/`instruct`。"""
+    if voice is not None and engine_accepts(engine, "voice"):
+        kwargs["voice"] = voice
+    if instruct is not None and engine_accepts(engine, "instruct"):
+        kwargs["instruct"] = instruct
+    return engine.synthesize(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -81,6 +119,8 @@ def _single(
     ref_text: str,
     work: Path,
     attempts_offset: int = 0,
+    voice: str | None = None,
+    instruct: str | None = None,
 ) -> tuple[TTSChunkResult, list[str]]:
     """单句合成（含换 seed 重试），返回最终结果与累计 flags。"""
     from ..stages.s5_tts import qc_check  # 避免循环导入
@@ -91,13 +131,16 @@ def _single(
     while attempts <= cfg.tts.max_retries_per_segment:
         seed = cfg.tts.seed + attempts_offset + attempts
         attempts += 1
-        result = engine.synthesize(
+        result = call_synthesize(
+            engine,
             text=job.text,
             ref_audio_path=ref_audio_path,
             ref_text=ref_text,
             out_wav_path=wav_path_for(work, job.turn_id),
             target_duration=job.target_duration,
             seed=seed,
+            voice=voice,
+            instruct=instruct,
         )
         _stamp(result, job, speaker, work, attempts + attempts_offset)
         ok, qc_flags = qc_check(wav_path_for(work, job.turn_id), cfg)
@@ -134,9 +177,16 @@ def synthesize_group(
     on_result: OnResult,
     *,
     progress_note: Callable[[TTSChunkResult], str] | None = None,
+    voice: str | None = None,
+    instruct: str | None = None,
 ) -> int:
     """按批合成一个说话人的全部句子；返回实际新增句数。"""
-    supports_batch = hasattr(engine, "synthesize_batch") and int(cfg.tts.batch_size) > 1
+    # 引擎声明 supports_batch=False（如 clone+xvector、VoxCPM2）时一律逐句
+    supports_batch = (
+        hasattr(engine, "synthesize_batch")
+        and int(cfg.tts.batch_size) > 1
+        and getattr(engine, "supports_batch", True)
+    )
     written = 0
     for batch in chunked(jobs, cfg.tts.batch_size if supports_batch else 1):
         results: list[TTSChunkResult] = []
@@ -150,6 +200,8 @@ def synthesize_group(
                     out_wav_path=wav_path_for(work, job.turn_id),
                     target_duration=job.target_duration,
                     seed=cfg.tts.seed,
+                    voice=voice,
+                    instruct=instruct,
                 )
                 for job in batch
             ]
@@ -164,13 +216,35 @@ def synthesize_group(
                 log.warning("批处理失败（%s），该批 %d 句退化为逐句", str(exc)[:160], len(batch))
                 results = []
         if not results:
-            results = [_single(engine, cfg, job, speaker, ref_audio_path, ref_text, work)[0] for job in batch]
+            results = [
+                _single(
+                    engine,
+                    cfg,
+                    job,
+                    speaker,
+                    ref_audio_path,
+                    ref_text,
+                    work,
+                    voice=voice,
+                    instruct=instruct,
+                )[0]
+                for job in batch
+            ]
 
         for job, result in zip(batch, results):
             if result.qc_status == "failed":
                 # 批内个别句质检失败：单句换 seed 重试，不必整批重跑
                 result, _ = _single(
-                    engine, cfg, job, speaker, ref_audio_path, ref_text, work, attempts_offset=1
+                    engine,
+                    cfg,
+                    job,
+                    speaker,
+                    ref_audio_path,
+                    ref_text,
+                    work,
+                    attempts_offset=1,
+                    voice=voice,
+                    instruct=instruct,
                 )
             on_result(result)
             if progress_note is not None:
@@ -192,10 +266,12 @@ def worker_main(payload: dict) -> None:  # pragma: no cover - 真机路径
     speaker = payload["speaker"]
     ref_audio_path = Path(payload["ref_audio_path"])
     ref_text = payload["ref_text"]
+    voice = payload.get("voice")
+    instruct = payload.get("instruct")
     jobs = [TurnJob.from_dict(raw) for raw in payload["jobs"]]
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    engine = Qwen3MlxTTSEngine(cfg)
+    engine = create_tts_engine(cfg, work_dir=work)
     (work / "tts").mkdir(parents=True, exist_ok=True)
     shard.parent.mkdir(parents=True, exist_ok=True)
     with shard.open("a", encoding="utf-8") as fh:
@@ -215,6 +291,8 @@ def worker_main(payload: dict) -> None:  # pragma: no cover - 真机路径
                 jobs,
                 on_result,
                 progress_note=lambda r: f"[{speaker}] tts {r.turn_id} {r.actual_duration:.2f}s",
+                voice=voice,
+                instruct=instruct,
             )
         finally:
             engine.unload()
@@ -222,7 +300,9 @@ def worker_main(payload: dict) -> None:  # pragma: no cover - 真机路径
 
 __all__ = [
     "TurnJob",
+    "call_synthesize",
     "chunked",
+    "engine_accepts",
     "max_tokens_for",
     "synthesize_group",
     "wav_path_for",

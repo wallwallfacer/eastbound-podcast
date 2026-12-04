@@ -68,3 +68,51 @@ def test_normalize_tts_text():
     assert "LLM" in out
     spelled = normalize_tts_text("我们用 LLM 做产品", ("LLM",), spell_out=True)
     assert "L L M" in spelled
+
+
+# ------------------- v0.4.0：中文朗读正则化 -------------------
+import pytest
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("2026年很关键", "二零二六年很关键"),
+        ("市场份额到了 50%", "市场份额到了百分之五十"),
+        ("增长了 3.5%", "增长了百分之三点五"),
+        ("成本 3.5 美元", "成本三点五美元"),
+        ("他今年 23岁", "他今年二十三岁"),
+        ("订阅价 $100", "订阅价一百美元"),
+        ("融资 $10B", "融资一百亿美元"),
+        ("来了 10-20 个人", "来了十到二十个人"),
+        ("在 X 上做产品", "在X上做产品"),
+        ("Scaling Law 很重要", "Scaling Law很重要"),
+        ("等等……", "等等。"),
+        ("先这样……再说", "先这样，再说"),
+        ("这一点——很重要", "这一点，很重要"),
+        ("我们有 12000 个用户", "我们有一万二千个用户"),
+    ],
+)
+def test_normalize_tts_text_spoken_chinese(raw, expected):
+    assert normalize_tts_text(raw) == expected
+
+
+def test_normalize_keeps_english_terms_intact():
+    out = normalize_tts_text("OpenAI 的 GPT-4 和 Scaling Law 都在变")
+    assert "OpenAI" in out
+    assert "GPT-4" in out  # 单个连字符不是破折号
+    assert "Scaling Law" in out  # 英文词间空格保留
+    assert "OpenAI的" in out
+
+
+def test_int_to_cn_boundaries():
+    from podcast_dub.utils.text_norm import int_to_cn
+
+    assert int_to_cn(0) == "零"
+    assert int_to_cn(10) == "十"
+    assert int_to_cn(12) == "十二"
+    assert int_to_cn(20) == "二十"
+    assert int_to_cn(100) == "一百"
+    assert int_to_cn(1010) == "一千零一十"
+    assert int_to_cn(10005) == "一万零五"
+    assert int_to_cn(100000000) == "一亿"

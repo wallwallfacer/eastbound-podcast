@@ -332,3 +332,130 @@ def test_stage5_survives_quality_disabled(cfg, ctx):
     assert metrics["turns"] == 2
     assert "quality" not in metrics
     assert not (ctx.work / "tts_quality.json").exists()
+
+
+# ================== v0.4.0：自动配音决策 / 多模式 probe ==================
+def _refs_for(genders: dict[str, str], f0: dict[str, float] | None = None) -> SpeakerRefs:
+    from podcast_dub.models import SpeakerRef as SR
+
+    f0 = f0 or {}
+    refs = {}
+    for speaker, gender in genders.items():
+        refs[speaker] = SR(
+            speaker_id=speaker,
+            ref_audio_path=f"/tmp/{speaker}.wav",
+            ref_text="ref",
+            duration_sec=8.0,
+            gender_guess=gender,
+            f0_median_hz=f0.get(speaker),
+        )
+    return SpeakerRefs(refs=refs)
+
+
+def test_resolve_speaker_cast_assigns_distinct_voices_by_gender(cfg):
+    from podcast_dub.stages.s5_tts import resolve_speaker_cast
+
+    refs = _refs_for(
+        {"SPEAKER_00": "male", "SPEAKER_01": "male", "SPEAKER_02": "female"}
+    ).refs
+    cast = resolve_speaker_cast(cfg, refs)
+
+    assert cast["SPEAKER_00"].voice == cfg.tts.native_male_voices[0]
+    assert cast["SPEAKER_01"].voice == cfg.tts.native_male_voices[1]
+    assert cast["SPEAKER_01"].voice != cast["SPEAKER_00"].voice
+    assert cast["SPEAKER_02"].voice in cfg.tts.native_female_voices
+    # 每个说话人也同时拿到 VoxCPM2 的音色槽位与描述（换引擎无需重新决策）
+    slots = {c.voxcpm2_slot for c in cast.values()}
+    assert len(slots) == 3
+    assert cast["SPEAKER_00"].voxcpm2_description
+    assert cast["SPEAKER_00"].instruct == cfg.tts.speaker_instruct
+    assert cast["SPEAKER_00"].source == "auto"
+
+
+def test_resolve_speaker_cast_respects_manual_override(cfg):
+    from podcast_dub.stages.s5_tts import resolve_speaker_cast
+
+    cfg.tts.speaker_voices = {"SPEAKER_00": "Vivian"}
+    cfg.tts.speaker_instruct_overrides = {"SPEAKER_00": "主持人语气"}
+    refs = _refs_for({"SPEAKER_00": "male", "SPEAKER_01": "male"}).refs
+    cast = resolve_speaker_cast(cfg, refs)
+
+    assert cast["SPEAKER_00"].voice == "Vivian"
+    assert cast["SPEAKER_00"].source == "manual"
+    assert cast["SPEAKER_00"].instruct == "主持人语气"
+    assert cast["SPEAKER_01"].voice != "Vivian"  # 手动占用的音色不再分配给他人
+
+
+def test_resolve_speaker_cast_unknown_gender_still_distinct(cfg):
+    from podcast_dub.stages.s5_tts import resolve_speaker_cast
+
+    refs = _refs_for({"A": "unknown", "B": "unknown"}).refs
+    cast = resolve_speaker_cast(cfg, refs)
+    assert cast["A"].voice != cast["B"].voice
+    assert {cast["A"].voice, cast["B"].voice} <= set(
+        cfg.tts.native_male_voices + cfg.tts.native_female_voices
+    )
+
+
+def test_cast_for_engine_picks_engine_specific_fields(cfg):
+    from podcast_dub.stages.s5_tts import cast_for_engine, resolve_speaker_cast
+
+    refs = _refs_for({"A": "male"}).refs
+    casting = resolve_speaker_cast(cfg, refs)["A"]
+
+    cfg.tts.engine = "qwen3_mlx"
+    cfg.tts.voice_mode = "native"
+    voice, instruct = cast_for_engine(cfg, casting)
+    assert voice == casting.voice
+    assert instruct == casting.instruct
+
+    cfg.tts.engine = "voxcpm2"
+    voice, instruct = cast_for_engine(cfg, casting)
+    assert voice == casting.voxcpm2_slot
+    assert instruct == casting.voxcpm2_description
+
+    cfg.tts.voice_mode = "clone"
+    assert cast_for_engine(cfg, casting) == (None, None)
+
+
+def test_stage5_persists_voice_cast_and_reuses_it(cfg, ctx):
+    make_episode(ctx, ["甲", "乙"], speakers=["SPEAKER_00", "SPEAKER_01"])
+    stage = TTSStage(engine=BatchMockEngine())
+    stage.run(ctx)
+    cast_path = ctx.work / "voice_cast.json"
+    assert cast_path.exists()
+    first = cast_path.read_text(encoding="utf-8")
+
+    # 续跑：即使 S3 的性别变了也不重新分配音色（保证同一集音色一致）
+    refs = SpeakerRefs.model_validate(json.loads((ctx.work / "speaker_refs.json").read_text()))
+    refs.refs["SPEAKER_00"].gender_guess = "female"
+    (ctx.work / "speaker_refs.json").write_text(refs.model_dump_json(), encoding="utf-8")
+
+    for path in (ctx.work / "tts").glob("*.wav"):
+        path.unlink()
+    (ctx.work / "tts_manifest.jsonl").unlink(missing_ok=True)
+    TTSStage(engine=BatchMockEngine()).run(ctx)
+    assert cast_path.read_text(encoding="utf-8") == first
+
+
+def test_probe_tts_modes_renders_each_route(cfg, ctx, monkeypatch):
+    from podcast_dub.stages import s5_tts
+
+    make_episode(ctx, ["甲", "乙"], speakers=["SPEAKER_00", "SPEAKER_01"])
+    created: list[str] = []
+
+    def factory(mode):
+        created.append(mode)
+        return MockEngine()
+
+    runs = s5_tts.probe_tts_modes(
+        ctx, modes=["native", "xvector"], turns_per_speaker=1, engine_factory=factory
+    )
+    assert created == ["native", "xvector"]
+    assert [r.mode for r in runs] == ["native", "xvector"]
+    for run in runs:
+        assert run.files
+        for path in run.files:
+            assert path.exists()
+            assert path.parent.name == run.mode
+        assert run.elapsed_sec >= 0.0

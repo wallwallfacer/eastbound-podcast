@@ -148,3 +148,70 @@ def test_evaluate_quality_samples_by_limit(cfg, tmp_path):
         )
     payload = evaluate_tts_quality(work, cfg, results, refs, mode="single", embedder=FakeEmbedder())
     assert payload["per_speaker"]["SPEAKER_00"]["n"] == 3
+
+
+# ------------------- v0.4.0：native 模式音色漂移门禁 -------------------
+def _env(tmp_path, freqs):
+    work = tmp_path / "work"
+    (work / "tts").mkdir(parents=True)
+    ref_path = work / "SPEAKER_00.wav"
+    write_wav(ref_path, sine(140.0, 1.5), 24000)  # 英文原声（与输出不同音高）
+    refs = {
+        "SPEAKER_00": SpeakerRef(
+            speaker_id="SPEAKER_00",
+            ref_audio_path=str(ref_path),
+            ref_text="hello",
+            duration_sec=1.5,
+        )
+    }
+    results = {}
+    for turn_id, freq in enumerate(freqs):
+        path = work / "tts" / f"{turn_id}.wav"
+        write_wav(path, sine(freq, 0.6), 24000)
+        results[turn_id] = TTSChunkResult(
+            turn_id=turn_id,
+            speaker="SPEAKER_00",
+            wav_path=str(path),
+            actual_duration=0.6,
+            target_duration=0.6,
+            sample_rate=24000,
+        )
+    return work, refs, results
+
+
+def test_native_mode_does_not_warn_on_ref_similarity(cfg, tmp_path):
+    """native 模式用内置中文音色，与英文原声的 sim_mean 天然偏低 —— 不能误报。"""
+    work, refs, results = _env(tmp_path, [200.0] * 6)
+    payload = evaluate_tts_quality(
+        work, cfg, results, refs, mode="native", embedder=FakeEmbedder(), native=True
+    )
+    entry = payload["per_speaker"]["SPEAKER_00"]
+    assert payload["native"] is True
+    assert "sim_mean" not in entry  # 不再与英文原声比
+    assert entry["self_sim_mean"] > 0.99  # 音色稳定
+    assert payload["flags"] == []
+
+
+class BucketEmbedder:
+    """把音高分成两桶、返回近乎正交的向量，模拟「音色换了个人」。"""
+
+    def embed(self, audio: np.ndarray, sr: int) -> np.ndarray:
+        f0 = median_f0(audio, sr) or 0.0
+        return np.array([1.0, 0.0, 0.0], dtype=np.float32) if f0 >= 160 else np.array(
+            [0.0, 1.0, 0.0], dtype=np.float32
+        )
+
+    def unload(self) -> None:
+        pass
+
+
+def test_native_mode_flags_voice_drift(cfg, tmp_path):
+    """半集 200Hz、半集 120Hz：自相似度掉下来时必须告警。"""
+    cfg.tts.quality.self_similarity_warn = 0.95
+    work, refs, results = _env(tmp_path, [200.0] * 3 + [120.0] * 3)
+    payload = evaluate_tts_quality(
+        work, cfg, results, refs, mode="native", embedder=BucketEmbedder(), native=True
+    )
+    entry = payload["per_speaker"]["SPEAKER_00"]
+    assert entry["self_sim_mean"] < cfg.tts.quality.self_similarity_warn
+    assert any(flag.startswith("self_sim_low") for flag in payload["flags"])

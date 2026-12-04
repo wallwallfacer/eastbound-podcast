@@ -1,4 +1,4 @@
-# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.3.3
+# PodcastDub — 英文长访谈全自动中文译制流水线技术规格书 (SPEC) v0.4.0
 
 > **给实现模型（Coding Agent）的阅读指令**：
 > 本文档是单一事实来源（Single Source of Truth）。请严格遵守本文档定义的文件路径、Pydantic 数据结构、SQLite 表结构、接口签名、Prompt 模板与库调用方式。**禁止擅自引入未声明的外部服务、禁止修改数据契约字段名、禁止实现“非目标范围”内的功能。**
@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
+| 0.4.0 | 2026-12-08 | **全链路中文自然度升级**（洋腔/发抖/金属味/电报体四个听感缺陷的根因修复）：① **S2 智能分离门控** `separation.mode = auto\|always\|off`，底噪 < `clean_floor_db` 的干净棚录播客直接跳过 Demucs（消除声底发虚与英文串音残影），S6 另加 `mastering.bg_min_rms_db` 跳过低能量背景混音；② **S3 参考音清洗**：时长收紧到 6-10s、完整句边界加分/半句截断降权、um/uh/you know 口癖按比例扣分，并估算 `f0_median_hz` + `gender_guess` 供原生音色配对；③ **S4 软字数预算** `budget_mode=soft`（1.35 倍内放行，> 2 倍才裁剪，`min_zh_chars=14` 兜底）彻底消灭「人类时代终结。」式电报体，Prompt 换成口语化要求，`utils/text_norm.py` 新增年份/百分比/货币/小数/范围/中英空格/省略号的朗读正则化，合并窗口放宽到 18s/26s；④ **S5 原生中文优先**：默认 `voice_mode=native` + `Qwen3-TTS-12Hz-1.7B-CustomVoice`（内置中文音色 Uncle_Fu/Dylan/Serena/Vivian + instruct 风格），显式采样参数 `temperature=0.7 / top_k=40 / top_p=0.85 / repetition_penalty=1.05`（旧路径走 ICL 时库内强制 1.5，直接破坏中文声调），新增 `clone+xvector`（只给声纹、避开 ICL 与 1.5）与 `clone+icl`（带截断回退）两档，新增 **VoxCPM2 引擎**（VoiceDesign→6s 中文锚点音克隆锁定，48kHz），新增自动配音决策 `work/voice_cast.json`、`self_sim_mean` 音色漂移门禁与 `probe-tts --modes native,xvector,icl,voxcpm2` A/B 试听；⑤ **S6 播客级母带**：抗混叠重采样（`scipy.signal.resample_poly` 取代 `np.interp`）、首尾静音裁剪、10/15ms 淡入淡出、按说话人活跃语音 RMS 均衡（`-20 dBFS`，带余量防削波）、同人衔接（0.15-0.60s）与换人停顿（0.25-1.20s）区分；⑥ 新增 `scipy` 直接依赖与 `tests/test_media_dsp.py`。**仍然全本地、全开源、零付费 API**。 |
 | 0.3.3 | 2026-12-04 | **S5 提速与音质门禁**：新增 `synthesize_batch`（同一参考音的多句走 mlx-audio `batch_generate`，一次前向摊薄 1.7B 权重的逐 token 读取）与**说话人级并行 worker 进程**（`multiprocessing` spawn，每进程独占一份模型，产物写 `work/tts_shards/<speaker>.jsonl` 由父进程合并去重）；新增配置 `tts.batch_size` / `parallel_workers` / `batch_fallback_to_single` / `worker_stall_timeout_sec` 与 `tts.quality.*`；批失败退化逐句、worker 崩溃/卡死转串行补跑、QC 失败仅重试该句；新增 `utils/quality.py`（基频中位数/IQR + wespeaker 声纹余弦相似度）与 `work/tts_quality.json`，`TTSChunkResult` 增 `speaker_similarity` / `f0_median`；新增 `scripts/bench_tts_speed.py` 真机基准与**采用规则**（提速 ≥1.67× 且 `sim_mean` 下降 ≤0.03 且 `f0_iqr` ≤1.25× 才采纳批处理）。**不更换模型、不修改采样参数、不缩短参考音**。 |
 | 0.3.2 | 2026-12-04 | **字幕优先通道**：`ingest.fetch_subtitles`（默认 `true`）让 S1 在下载音频时用 `--write-subs --write-auto-subs --sub-langs --sub-format json3/vtt/srt/best` 顺带拉源码字幕，字幕落 `work/captions/`（不经 `--convert-subs`，保住 json3 逐词时间戳）；新增 `asr.source = auto\|captions\|whisper` 与 `utils/captions.py`（逐词时间轴去重 → 段 → 统计/门槛），`auto` 下字幕达标就跳过 Whisper，否则回退；**唯一一次 LLM pass**（`prompts/captions_repair.md`）同时做补标点/改明显误听/轻度润色与语义质检（`quality.ok`，过半批次否决则整集回退 Whisper）；确定性门槛（覆盖率/词密度/拉丁字母比）在 LLM 之前跑，不通过不花 token；`--section` 片段按 section 起点平移字幕时间轴；`EpisodeMeta` 增 `captions_path`/`captions_kind`；`download_meta.json` 增 `captions` 块；`dub run/retry --asr` 单次覆盖；Demucs 与背景混音**不变**。 |
 | 0.3.1 | 2026-12-03 | **下载加固**（汲取 `video-download` skill 实战经验）：`YtdlpSource` 下载改走子进程 `sys.executable -m yt_dlp`（可设 `download_timeout_sec` 真超时、可 kill、可清 `.part`、argv 纯函数可单测）；新增反爬凭证 `cookies_from_browser` / `cookies_file`（**默认全关**，`dub add --cookies-from-browser/--cookies` 落库到新列 `episodes.cookies_mode`，Stage 1 优先读 episode 级）；**停止覆盖 UA**（`user_agent: null`，交给 yt-dlp 按平台选择）；下载后硬校验 `validate_download()`（`duration>0`、必须有音轨、整集体积 ≥ `min_media_bytes`、片段时长覆盖率 ≥ `section_duration_ratio_min`）；新增 `work/download_meta.json` 溯源 sidecar；doctor 的 `yt_dlp` 检查改为真实 `--version`，新增「下载凭证」行；失败信息内联三条可操作提示（cookie / 代理 / 升级 yt-dlp）。 |
@@ -164,7 +165,7 @@ podcast-dub/
 
 ## 4. 数据契约与存储规范
 
-### 4.1 配置文件 (`config/settings.yaml`)
+### 4.1 配置文件 (`config/settings.yaml`，v0.4.0 默认值)
 
 ```yaml
 workspace_dir: "./workspace"
@@ -231,28 +232,36 @@ diarization:
   global_cluster_min_chunks: 2       # 少于该块数时不做跨块全局聚类
 
 separation:
-  enabled: true
+  enabled: true                      # v0.4.0：false 等价 mode: off（向后兼容）
+  mode: "auto"                       # auto（底噪判定）| always（无条件 Demucs）| off
   demucs_model: "htdemucs"
   device: "mps"                      # 若 MPS 报错自动降级 cpu
+  clean_floor_db: -42.0              # auto 模式下底噪低于该值 → 判定干净人声，跳过 Demucs
 
 segmenting:                          # Stage 4 意群合并规则（原为正文散落阈值）
   split_gap_sec: 0.8
-  max_turn_sec: 14.0
-  hard_max_turn_sec: 20.0
+  max_turn_sec: 18.0                 # v0.4.0：14 → 18，减少同人长段落反复切碎
+  hard_max_turn_sec: 26.0            # v0.4.0：20 → 26
 
 ref_mining:
-  min_duration_sec: 10.0
-  max_duration_sec: 15.0
+  min_duration_sec: 6.0              # v0.4.0：10 → 6（Qwen3-TTS / VoxCPM2 的最佳参考窗口）
+  max_duration_sec: 10.0             # v0.4.0：15 → 10
   fallback_min_duration_sec: 5.0
   fallback_max_duration_sec: 18.0
-  target_duration_sec: 12.0
+  target_duration_sec: 8.0           # v0.4.0：12 → 8
   duration_tolerance_sec: 5.0
-  min_words: 18
-  max_words: 45
+  min_words: 12                      # v0.4.0：18 → 12
+  max_words: 35                      # v0.4.0：45 → 35
   max_internal_gap_sec: 0.8
   min_rms_db: -35.0
   hard_min_rms_db: -48.0             # 兜底片段的绝对下限，低于则认为该说话人无可用参考音
   max_peak_db: -1.0
+  # v0.4.0 完整句边界 + 口癖惩罚
+  sentence_bonus: 0.25               # 组末段以 .?! 结尾
+  clean_start_bonus: 0.15            # 组首段紧跟句末标点（或本说话人首段）
+  broken_boundary_penalty: 0.4       # 头尾都不在句边界
+  disfluency_penalty_max: 0.6        # um/uh/you know 等口癖占比的扣分上限
+  gender_male_max_hz: 165.0          # 中位基频 < 该值判 male，否则 female
 
 llm:
   base_url: "https://api.deepseek.com/v1"
@@ -260,19 +269,27 @@ llm:
   temperature: 0.2
   max_retries: 3
   timeout_sec: 120
-  zh_chars_per_sec: 4.4              # 用于计算目标字数预算
+  zh_chars_per_sec: 5.5              # v0.4.0：4.4 → 5.5（软上限，不再是硬红线）
   chars_per_zh_han: 1.0              # 字数预算换算：1 个汉字 = 1.0 字
   chars_per_zh_en_word: 1.5          # 字数预算换算：1 个英文单词 = 1.5 字
   budget_retry: 1                    # 超预算时带反馈重试次数
+  # v0.4.0 字数预算模式：soft = 预算只是参考（优先自然口语）；strict = v0.3.x 硬压榨
+  budget_mode: "soft"
+  min_zh_chars: 14                   # 短句预算下限（旧版为 4，直接导致电报体）
+  budget_soft_factor: 1.35           # soft 模式下 1.35 倍以内直接放行
+  budget_hard_factor: 2.0            # 超过 2.0 倍才允许确定性裁剪
   pass1_sample_max_turns: 60
   pass1_sample_max_chars: 12000
   batch_turns: 15                    # Pass 2 每批 turn 数
   context_turns: 3                   # 每批附带的只读上文 turn 数
 
 tts:
-  engine: "qwen3_mlx"
-  # 16GB Mac 可改为 "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
-  model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+  engine: "qwen3_mlx"                # qwen3_mlx | voxcpm2
+  voice_mode: "native"               # native（内置中文音色，零参考音）| clone（克隆英文原声）
+  clone_mode: "xvector"              # voice_mode=clone 时：xvector（只给声纹）| icl（完整 ICL）
+  # 16GB Mac 可改为 "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16"
+  model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+  clone_model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"  # voice_mode=clone 时自动改用它
   sample_rate: 24000                 # 期望采样率；实际以 GenerationResult.sample_rate 为准
   lang_code: "Chinese"               # 必须在 generate() 中显式传入（跨语种克隆铁律）
   split_guard: true                  # tts_text 中出现换行/制表符即视为 bug 并抛错
@@ -289,19 +306,54 @@ tts:
   parallel_workers: 2                # 说话人级并行进程上限；1 = 单进程
   batch_fallback_to_single: true     # 批处理抛错时该批退化为逐句
   worker_stall_timeout_sec: 600      # worker 超过该秒数无新增产物即判卡死并转串行补跑
+  # —— v0.4.0 显式采样参数（不依赖模型 generation_config 的 0.9/50 高温默认）——
+  temperature: 0.7
+  top_k: 40
+  top_p: 0.85
+  repetition_penalty: 1.05           # 库内 ICL 分支会强制 max(该值, 1.5)，故 native/xvector 是主路径
+  # —— v0.4.0 原生中文音色池与风格 ——
+  native_male_voices: ["Uncle_Fu", "Dylan", "Eric"]     # Eric 为四川话，仅作第三男声
+  native_female_voices: ["Serena", "Vivian"]
+  speaker_voices: {}                 # 手动覆盖：{"SPEAKER_00": "Vivian"}
+  # 实测（同一集）：比「语速适中」快约 20%（3.2 → 3.9 字/秒），CustomVoice 默认朗读偏慢
+  speaker_instruct: "像播客里随口聊天那样说，语速自然偏快一点，不要播音腔"
+  speaker_instruct_overrides: {}     # 按角色微调：{"SPEAKER_00": "主持人语气"}
+  speaker_ref_overrides: {}          # 自带中文参考音（仅 clone 模式有意义）
+  spell_out_acronyms: false          # 缩写逐字母朗读
+  # —— v0.4.0 VoxCPM2（VoiceDesign → 锚点音克隆锁定，48kHz）——
+  voxcpm2_model_id: "mlx-community/VoxCPM2-8bit"
+  voxcpm2_cfg_value: 2.0
+  voxcpm2_timesteps: 10
+  voxcpm2_anchor_text: "大家好，欢迎收听今天的节目，我们聊一聊人工智能领域最近发生的变化。"
+  voxcpm2_voice_descriptions:        # 2 男 2 女标准普通话播客音色
+    male_1: "一位四十岁左右的中文男性播客主持人，声音沉稳、低沉、语速适中，发音清晰标准"
+    male_2: "一位三十岁左右的中文男性科技嘉宾，声音清亮自然、有活力，标准普通话"
+    female_1: "一位三十岁左右的中文女性播客主持人，声音温和亲切、明亮清晰，标准普通话"
+    female_2: "一位三十五岁左右的中文女性科技从业者，声音干净利落、沉稳专业，标准普通话"
   quality:
     enabled: true                    # 音质客观指标（只告警、不阻断）
     sample_turns: 40                 # 每个说话人抽样的句数
-    similarity_warn: 0.45            # 单句声纹相似度低于此值记 flag
+    similarity_warn: 0.45            # 单句声纹相似度低于此值记 flag（native 模式不用）
     f0_iqr_warn_hz: 30.0             # 说话人内基频 IQR 超过此值记 flag
+    self_similarity_warn: 0.65       # native 模式的音色漂移门禁（自相似度质心余弦）
 
 mastering:
   # --- 中文独立时间轴（v0.3.0）---
-  min_turn_gap_sec: 0.20             # 句间停顿下限（防止两句粘死）
-  max_turn_gap_sec: 1.50             # 句间停顿上限（原英文长空档压到该值）
+  same_speaker_min_gap_sec: 0.15     # v0.4.0：同一说话人连续分块的停顿下限
+  same_speaker_max_gap_sec: 0.60     # v0.4.0：同上上限
+  min_turn_gap_sec: 0.25             # 换人停顿下限（对话呼吸感）
+  max_turn_gap_sec: 1.20             # 换人停顿上限
   tail_pad_sec: 0.30                 # 末尾留白，避免播放器截断尾音
   length_ratio_warn: 1.35            # 中文总长/原英文轴 超过该比例仅 WARN
+  # --- v0.4.0 拼接工艺 ---
+  fade_in_ms: 10.0                   # 每句淡入（消除拼接咔嗒声）
+  fade_out_ms: 15.0                  # 每句淡出
+  trim_silence_db: -45.0             # 首尾死寂裁剪阈值
+  trim_pad_ms: 30.0                  # 裁剪后保留的自然气息
+  speaker_level_target_db: -20.0     # 说话人活跃语音 RMS 目标
+  speaker_level_max_gain_db: 12.0    # 单说话人增益限幅（防极端放大）
   bg_duck_db: -20.0
+  bg_min_rms_db: -40.0               # audio_bg.wav 能量低于该值（串音残影）时不混入
   target_lufs: -16.0
   true_peak_db: -1.5
   loudness_range: 11.0
@@ -514,10 +566,12 @@ CREATE INDEX IF NOT EXISTS idx_stage_runs_ep ON stage_runs(episode_id, stage_nam
   │   ├── tts/<turn_id>.wav
   │   ├── tts_manifest.jsonl       # 追加式真相来源
   │   ├── tts_manifest.json        # 原子快照（每 25 条 + 结束时）
+  │   ├── voice_cast.json          # v0.4.0 自动配音决策（说话人 -> 音色/音色槽位）
+  │   ├── speaker_refs/<slot>_anchor_zh.wav  # v0.4.0 VoxCPM2 锚点音
   │   ├── alignment_plan.json
   │   ├── timeline.json           # 中文时间轴 + 重映射章节（S6 写，S7 读）
   │   ├── subtitles_bilingual.ass # 中间生成物（同时拷一份到 dist）
-  │   ├── probe/                   # dub probe-tts 试听样音
+  │   ├── probe/<mode>/            # dub probe-tts 试听样音（--modes 时按路线分目录）
   │   └── progress.json
   └── dist/                       # 终产物（v0.3.0 起无 MP4）
       ├── episode_zh.mp3
@@ -662,7 +716,7 @@ class Publisher(Protocol):
 - 下游零改动：`_speech_turns` / diarization / `assign_speakers_to_segments` 与 Whisper 路径共用，输入仍是 `[{start,end,text}]`。
 - 收益边界：字幕只省 Whisper（约 5–10 分钟/1 小时素材）；**Demucs 仍照跑**（S6 需要 `audio_bg.wav` 做背景压低，S3 参考音用 `audio_vocals.wav`）。
 
-**2.1 人声分离（独立子进程，F7）**
+**2.1 人声分离（独立子进程，F7；v0.4.0 新增 auto 门控）**
 
 ```python
 cmd = [
@@ -676,7 +730,19 @@ cmd = [
 
 - **禁止**使用裸 `python -m demucs`（会命中错误解释器）。必须 `sys.executable`。
 - 产物 `demucs/<model>/audio_44k_stereo/{vocals,no_vocals}.wav` 映射为 `work/audio_vocals.wav`、`work/audio_bg.wav`，再由 `audio_vocals.wav` 转出 `work/audio_vocals_16k.wav`（16k 单声道）。
-- `separation.enabled == false` 时**完全不跑 Demucs**：不产出 `audio_bg.wav`，Stage 6 不混背景（见 2.4 与 Stage 6 的“无背景分支”说明）。
+
+**2.1.1 分离门控（v0.4.0，`prepare_vocals` / `decide_separation`）**
+
+| `separation.mode` | 行为 |
+| :--- | :--- |
+| `off`（或旧配置 `enabled: false`） | 完全不跑 Demucs，不产出 `audio_vocals*.wav` / `audio_bg.wav`，ASR 与 S3 用 `audio_16k_mono.wav` |
+| `always` | 无条件跑 Demucs（旧行为） |
+| `auto`（默认） | 先估底噪再决定，见下 |
+
+- 底噪估计：`read_wav_sample()` 从 `audio_16k_mono.wav` 取至多 180s（长文件取 4 个等距窗口，避免整集读进内存），`estimate_noise_floor_db()` 取能量最低 15% 帧的中位 RMS。
+- `floor < separation.clean_floor_db`（默认 -42dB）→ **判定干净棚录纯人声，跳过 Demucs**：直接把 `audio_44k_stereo.wav` 单声道下混写 `work/audio_vocals.wav`（零失真），不产出 `audio_bg.wav`，metrics 记 `separation_skipped: true` 与 `noise_floor_db`。
+  - 理由：纯对话节目过 `htdemucs` 会让声底发虚，并把残留的英文人声串进 `no_vocals`，后者在 S6 被垫在中文下面（`-20dB`）造成"洋腔重影"。
+- 下游选源改为**看文件存在性**而非配置：`_asr_input` = `audio_vocals_16k.wav` 存在则用它，否则 `audio_16k_mono.wav`；S3 `ref_source` 同理（`audio_vocals.wav` → `audio_16k_mono.wav`）。
 
 **2.2 转写**
 
@@ -726,14 +792,24 @@ def assign_speakers_to_segments(whisper_segments, diarization_turns) -> list[Raw
 
 - 输出 `work/diarized_en.json`（`DiarizedTranscript`），`speakers` 去重升序。
 
-### Stage 3: `s3_ref_mining.py` — 黄金参考音色自动挖掘
+### Stage 3: `s3_ref_mining.py` — 黄金参考音色自动挖掘 + 说话人声学画像（v0.4.0 清洗）
 
-- 参考音源（F11）：`separation.enabled == true` → `work/audio_vocals.wav`；`false` → `work/audio_16k_mono.wav`。
+- 参考音源：`work/audio_vocals.wav` 存在 → 用它（44.1k 更保真）；否则 `work/audio_16k_mono.wav`。
 - 对每个说话人，滑动拼接**无重叠、连续（间隔 < `ref_mining.max_internal_gap_sec`）**、时长 `ref_mining.min_duration_sec–max_duration_sec`、峰值 < `ref_mining.max_peak_db` dBFS、RMS > `ref_mining.min_rms_db` dBFS、词数 `ref_mining.min_words–max_words` 的片段，按公式打分：
 
-  $$\text{Score} = 1.0 - \frac{|d - \text{target}|}{\text{tolerance}} + 0.3 \cdot \text{speech\_density} - 0.5 \cdot \text{silence\_ratio}$$
+  $$\text{Score} = 1.0 - \frac{|d - \text{target}|}{\text{tolerance}} + 0.3 \cdot \text{speech\_density} + \text{bonus} - \text{penalty}$$
 
   （`target = ref_mining.target_duration_sec`，`tolerance = ref_mining.duration_tolerance_sec`）
+
+  **v0.4.0 加分/扣分项**（口癖与半句截断是克隆韵律被污染的元凶）：
+  - `+ sentence_bonus`：组末段以 `.` `?` `!` 结尾（完整句）；
+  - `+ clean_start_bonus`：组首段是该说话人首段，或紧跟在句末标点之后；
+  - `- broken_boundary_penalty`：头尾都落在半句中间；
+  - `- min(disfluency_penalty_max, 2.5 × disfluency_ratio)`，其中 `disfluency_ratio` 是 um/uh/erm/hmm（权重 1.0）、you know/i mean（0.75）、sort of/kind of（0.5）、like/actually/basically（0.25）的加权词占比。
+
+- **声学画像**：对选中的参考音计算 `median_f0`（40ms 帧 / 20ms 步 / 70-300Hz 归一化自相关），写入 `SpeakerRef.f0_median_hz`，并按 `ref_mining.gender_male_max_hz` 判定 `gender_guess`（male/female/unknown），供 S5 原生中文音色自动配对。
+- **抗混叠重采样**：参考音一律 `resample_audio(clip, sr, 24000)`（`scipy.signal.resample_poly`）；禁止 `np.interp` 线性插值（44.1k→24k 会把 12kHz 以上折回可听频段）。
+- **本地参考音覆盖**：`tts.speaker_ref_overrides[SPEAKER_ID] = {path, text}` 存在时直接采用该中文参考音（`qc_flags += ["ref_override"]`），不再挖掘。
 - 兜底 1：范围扩到 `ref_mining.fallback_min_duration_sec–fallback_max_duration_sec`，RMS 下限放宽到 `ref_mining.hard_min_rms_db`，仍按上式打分。
 - 兜底 2：兜底 1 仍无候选 → 取该说话人最长可用片段（时长 ≥ 1.0s），并在 `SpeakerRef.qc_flags` 中加 `["ref_fallback"]`，同时记 WARN。
 - 导出 24kHz 单声道 `work/speaker_refs/<SPEAKER_ID>.wav`，原子写入 `work/speaker_refs.json`；`ref_text` 必须为纯文本字符串（拼接参与 turn 的 `text`，用于 Qwen3-TTS 克隆）；`ref_segment_ids` 记录参与拼接的 `RawSegment.id` 列表。
@@ -742,9 +818,11 @@ def assign_speakers_to_segments(whisper_segments, diarization_turns) -> list[Raw
 
 **4.1 意群合并**：遇说话人切换、间隔 > `segmenting.split_gap_sec`、合并后 > `segmenting.max_turn_sec` 且句末为 `.?!`、或硬上限 > `segmenting.hard_max_turn_sec` 时切分。
 
-**4.2 字数预算**：
+**4.2 字数预算（v0.4.0 软约束）**：
 
-$$\text{max\_zh\_chars} = \max(4, \lfloor (end - start) \times \text{llm.zh\_chars\_per\_sec} \rfloor)$$
+$$\text{max\_zh\_chars} = \max(\text{llm.min\_zh\_chars}, \lfloor (end - start) \times \text{llm.zh\_chars\_per\_sec} \rfloor)$$
+
+`min_zh_chars`（默认 14）是硬下限：v0.3.x 的 `max(4, …)` 会把 1-2s 的短句压成「人类时代终结。」这种电报体，中文听众听到的就是抖与不自然。
 
 **4.3 Pass 1（全局建档）**：读取 `prompts/pass1_profile.md`。输入必须包含：
 
@@ -769,20 +847,62 @@ $$\text{max\_zh\_chars} = \max(4, \lfloor (end - start) \times \text{llm.zh\_cha
       """按 、，；： 从句级从尾部裁剪至预算内；单句仍超限时按字符硬切并补句号。"""
   ```
 
-- 逐 turn 校验流程：
-  1. `count_zh_budget(text_zh) <= max_zh_chars` → 通过。
-  2. 超限 → 带反馈重试至多 `llm.budget_retry` 次，反馈文案必须含差额：`当前 {n} 字，上限 {max_zh_chars} 字，请删减约 {n - max} 字`；成功后 `qc_flags += ["budget_retried"]`。
-  3. 仍超限 → `trim_to_budget()` 确定性裁剪到限内，`qc_flags += ["trimmed"]`，记 WARN。
+- 逐 turn 校验流程（v0.4.0 双模式，`llm.budget_mode`）：
+  1. `count_zh_budget(text_zh) <= max_zh_chars` → 通过（两种模式相同）。
+  2. **soft（默认）**：`<= max_zh_chars × budget_soft_factor`（1.35）→ **直接放行，不重写**（正常口译冗余，删了反而电报体）。
+  3. 超过软上限 → 带反馈重试至多 `llm.budget_retry` 次，反馈文案必须含差额：`上一版译文 {n} 字，超过参考上限 {target} 字，请删减约 {n - target} 字`（并显式要求"不要改成电报体"）；成功后 `qc_flags += ["budget_retried"]`。
+  4. 重试后仍在 `soft_limit` 与 `hard_limit`（`× budget_hard_factor`，2.0）之间 → **保留自然译文**，不裁剪。
+  5. `> hard_limit`（极端失控）→ `trim_to_budget()` 确定性裁剪到 `hard_limit` 内，`qc_flags += ["trimmed"]`，记 WARN。
+  6. **strict** 模式：`soft_limit = hard_limit = max_zh_chars`，即 v0.3.x 的旧行为（超一字就重写，再超就裁到预算）。
 - LLM 漏返回某 turn：单条重试 1 次；仍失败 → `text_zh = text_en` 的占位短句（≥ 4 字，保证可合成），`qc_flags += ["llm_missing"]`，记 WARN，**不阻塞流水线**。
 
 **4.6 正则化与落盘**：经 `utils/text_norm.py` 生成 `tts_text`（与 `text_zh` 分开存储；`spell_out_acronyms` 中的缩写转为逐字母读法，去除 Markdown/括号注释/多余空白，**不得包含换行**）。原子写入 `work/translated_zh.json`。
 
+`normalize_tts_text()` 的 v0.4.0 处理顺序（纯正则、可完整单测）：
+
+1. 去括号注释（`（笑）`/`[音乐]`）与 Markdown 符号 → 折叠空白；
+2. 可选缩写逐字母（读 `tts.spell_out_acronyms`，不再硬编码 `False`）；
+3. **数字口语化**（顺序敏感）：`$100`/`$10B`/`$3.5M` → 一百美元/一百亿美元/三百五十万美元；`50%`/`3.5%` → 百分之五十/百分之三点五；`2026年` → 二零二六年（逐位读）；`10-20` → 十到二十；`3.5` → 三点五；`23岁`/`12000个` → 二十三岁/一万二千个；
+4. **空格整理**：删掉汉字与英文/数字之间的冗余空格（`在 X 上` → `在X上`），但保留英文词间空格（`Scaling Law`、`GPT-4` 的单个连字符不动）；
+5. **标点规范**：`……` / `...` → `，`（句尾则 `。`），`——` / `--` → `，`，连续逗号折叠。
+
 ### Stage 5: `s5_tts.py` — 本地跨语种克隆合成 + 自动质检自愈
 
-**5.1 Qwen3-TTS Base 调用铁律（F2）**
+**5.1 TTS 引擎与三种路线（v0.4.0：原生中文优先）**
+
+| 路线 | 模型 | 调用要点 | 批处理 |
+| :--- | :--- | :--- | :--- |
+| `voice_mode=native`（默认） | `Qwen3-TTS-*-CustomVoice` | `voice=<内置中文音色>` + `instruct=<播客语气>`，**不传 ref_audio** | 支持（连续批处理） |
+| `voice_mode=clone` + `clone_mode=xvector` | `Qwen3-TTS-*-Base` | 只传 `ref_audio`，**`ref_text=None`**（x-vector 声纹路径） | 不支持（库内批处理要求 ref_audio 与 ref_text 同时存在） |
+| `voice_mode=clone` + `clone_mode=icl` | `Qwen3-TTS-*-Base` | `ref_audio` + `ref_text`（完整 ICL） | 支持，但命中 token 上限即回退逐句 |
+| `engine=voxcpm2` | `VoxCPM2-8bit`（48kHz） | native：VoiceDesign 造 6s 中文锚点音 → 全集 `ref_audio` 锁定；clone：直接传 S3 参考音 | 不支持 |
+
+**5.1.0 真机实测（v0.4.0，`dub probe-tts --modes`，n=4 句／2 说话人，尚未做人工听感验收）**
+
+样本：`20261201_fred-new-23-openai-will-depue_286fd7` 的 4 个 turn，同一批文本、同一份 S3 参考音，`speaker_instruct` 已换成"语速自然偏快一点"。
+
+| 路线 | 音频/原文目标时长 | 语速（字/秒） | 音色匹配（f0 中位 vs 原声） | 合成 RTF |
+| :--- | :--- | :--- | :--- | :--- |
+| `native` | SPEAKER_00 **0.99×** / SPEAKER_01 **1.79×** | 4.07 / 3.60 | 女 214→247Hz（原声 220）、男 141→128Hz（原声 157） | 0.86（批处理 0.55） |
+| `clone+xvector` | 0.77× / 1.10× | 5.21 / 5.87 | 女 208/207、男 156/149 | 0.86 |
+| `voxcpm2`（native） | 0.86× / 1.07× | 4.69 / 6.01 | 女 218/205、男 123/130 | 1.11（另需 ~20s/音色生成锚点音） |
+
+怎么读这张表（**避免过度解读**）：
+
+- 超长**主要不在 native 模式本身**，而在 SPEAKER_01：他的中文译文 318 汉字压在 49s 的原文窗口里（需要 6.5 字/秒才追平）。native 只是把它读成 3.6 字/秒（1.79×），而 voxcpm2 / xvector 是**用 6.0 / 5.9 字/秒的偏快语速去追平**——对纯音频播客来说，这比"稍长一点但从容"更伤听感。
+- SPEAKER_00 在 native 下是 0.99×（4.07 字/秒），说明 native 的语速本身是可用的；f0 也比其他路线更接近真人（女声落回 220Hz 区间）。
+- 风险点（听感验收时重点听）：native 长 turn（>150 汉字）可能拖到 45-48s，自回归漂移与重试成本都会上升；voxcpm2 在快速段落会压到 6.3 字/秒且 f0 IQR 掉到 27Hz（有赶读／漏字嫌疑），个别句活跃 RMS 达 -14dB 需要查削波。
+- 结论：默认仍保持 `native`（地道度 + 批处理速度），换路线是一行配置（`tts.engine` / `tts.voice_mode`），但**出厂前必须做一次人工盲听**。要让 fast speaker 的长度更贴原节目，优先调 S4 的 `budget_soft_factor` / `zh_chars_per_sec`，而不是把 TTS 语速往上推。
+
+- **为什么默认 native**：`mlx-audio` 在「`ref_audio` + `ref_text` 同时存在」时走 ICL 续写，把英文参考音频的语音节奏直接拼到中文前面（洋腔），并且在 `qwen3_tts.py` 内强制 `repetition_penalty = max(传入值, 1.5)`（官方默认 1.05）——高温+强惩罚会直接破坏中文声调与元音稳定性（发抖、发飘）。native 与 xvector 都不进 ICL 分支。
+- **显式采样参数**：`temperature=tts.temperature(0.7)`、`top_k=tts.top_k(40)`、`top_p=tts.top_p(0.85)`、`repetition_penalty=tts.repetition_penalty(1.05)`。不传就落到 `_resolve_generation_options` 的默认值（temperature 0.9 / top_k 50），主 talker 与 code_predictor 同时高温。
+- 模型选择自动按模式：`voice_mode=native` → `tts.model_id`，`voice_mode=clone` → `tts.clone_model_id`（CustomVoice 模型没有 ref_audio 克隆路径）。
+- VoxCPM2 锚点音存 `work/speaker_refs/<slot>_anchor_zh.wav`，同一音色只生成一次；`cfg_value=2.0`、`inference_timesteps=10`。
+
+**5.1.1 单句调用骨架（Base 克隆路线，F2）**
 
 ```python
-# 严禁传 voice 参数；ref_text 必须是精确参考文本字符串，严禁传文件路径
+# Base 路线：严禁传 voice 参数；ref_text 必须是精确参考文本字符串，严禁传文件路径
 # 严禁传 speed= 参数（mlx-audio 的 adjust_speed 是重采样，会变调）
 mx.random.seed(seed)
 parts, sample_rates, rtfs, peaks, tokens = [], [], [], [], []
@@ -792,6 +912,8 @@ for result in model.generate(
     ref_text=ref_text,
     lang_code=cfg.tts.lang_code,                        # "Chinese"，必须显式传
     max_tokens=int(max(120, target_duration * 12.5 * 2.2)),
+    temperature=tts.temperature, top_k=tts.top_k, top_p=tts.top_p,
+    repetition_penalty=tts.repetition_penalty,
 ):
     parts.append(np.asarray(result.audio))
     sample_rates.append(getattr(result, "sample_rate", None))
@@ -830,7 +952,9 @@ sf.write(str(out_wav_path), audio, samplerate=sr, subtype="PCM_16")
 
 **5.5 QC 与 metrics**：每次合成记录 `result.real_time_factor`、`peak_memory_usage`、`token_count`，阶段结束时聚合为 `rtf_avg` / `peak_mem_mb` 写入 `stage_runs.metrics_json`。
 
-**5.6 `dub probe-tts`（试听保险）**：对每位说话人各渲染 3 句（取该说话人 `text_zh` 最长的 3 个 turn）到 `work/probe/<SPEAKER_ID>_<turn_id>.wav`，不做质检门禁、不进 `tts_manifest.jsonl`，供人工在跑全量 TTS 前确认跨语种克隆声色。
+**5.6 `dub probe-tts`（试听保险）**：对每位说话人各渲染 3 句（取该说话人 `text_zh` 最长的 3 个 turn）到 `work/probe/<SPEAKER_ID>_<turn_id>.wav`，不做质检门禁、不进 `tts_manifest.jsonl`，供人工在跑全量 TTS 前确认音色。
+
+- v0.4.0 新增 `--modes native,xvector,icl,voxcpm2,voxcpm2-clone`：同一批句子按每条路线分别渲染到 `work/probe/<mode>/`，并打印 `elapsed(s) / audio(s) / rtf` 对比表，便于盲听验收后再决定默认引擎。
 
 **5.7 提速：同一说话人批处理 + 说话人级并行（v0.3.3）**
 
@@ -852,6 +976,7 @@ for result in model.batch_generate(
     audios[result.sequence_idx] = np.asarray(result.audio)   # 按序号归位
 ```
 
+- native 路线的批处理改传 `voices=[...]` / `instructs=[...]`（每句各自的音色与风格），不传 `ref_audio`。`clone+xvector` 的 `supports_batch` 恒为 `False`，S5 自动逐句（可配合 `parallel_workers` 提速）。
 - 批内每句仍需**逐句 QC**（阈值同 5.2），失败句只对该句换 seed 单句重试，不整批重跑。
 - `tts.batch_size == 1` → 完全不进批处理路径（等价 v0.3.2 行为）。
 - 引擎不支持 `synthesize_batch`（Mock/测试引擎）或整批只有 1 句时，自动走单句路径。
@@ -881,6 +1006,7 @@ for result in model.batch_generate(
 - 抽样 `tts.quality.sample_turns` 句/说话人（均匀间隔）；`tts.quality.enabled == false` 时不产出、也不加载声纹模型。
 - 只告警不阻断：低于 `similarity_warn` 或 IQR 超 `f0_iqr_warn_hz` 时写 `flags`，同时把整块 `quality` 写进 `stage_runs.metrics_json`。
 - 逐句值回填 `TTSChunkResult.speaker_similarity` / `f0_median`（抽样句有值，其余为 `null`）。
+- **v0.4.0 `native` 模式的音色漂移门禁**：native 用内置中文音色，与英文原声的 `sim_mean` 天然偏低，**不再**按 `similarity_warn` 告警；改以 `self_sim_mean`（每个抽样句与该说话人嵌入质心的余弦，`< tts.quality.self_similarity_warn` 记 `self_sim_low`）+ `f0_iqr` 作为稳定性判据。
 
 ### Stage 6: `s6_mastering.py` — 中文独立时间轴、混音与双语字幕
 
@@ -897,23 +1023,33 @@ for i, turn in enumerate(ordered):
     cursor += d
     if i + 1 < len(ordered):
         pause = ordered[i+1].start - turn.end             # 原英文两句之间的真实停顿
-        cursor += clamp(pause, cfg.mastering.min_turn_gap_sec, cfg.mastering.max_turn_gap_sec)
+        if ordered[i+1].speaker == turn.speaker:          # v0.4.0：同人衔接 vs 换人停顿
+            cursor += clamp(pause, cfg.mastering.same_speaker_min_gap_sec,
+                                   cfg.mastering.same_speaker_max_gap_sec)
+        else:
+            cursor += clamp(pause, cfg.mastering.min_turn_gap_sec, cfg.mastering.max_turn_gap_sec)
 
 total_duration = items[-1].place_end + cfg.mastering.tail_pad_sec
 english_span   = max(t.end) - min(t.start)
 length_ratio   = total_duration / english_span
 ```
 
-- 句间停顿取**原英文真实间隔**，夹在 `[min_turn_gap_sec, max_turn_gap_sec]`（默认 `[0.20, 1.50]`）：下限防止两句粘死，上限把源里的长空档压掉。
+- 句间停顿取**原英文真实间隔**，并按是否换人夹在不同区间（v0.4.0）：
+  - 同一说话人连续分块 → `[same_speaker_min_gap_sec, same_speaker_max_gap_sec]`（默认 `[0.15, 0.60]`），句内接续更紧；
+  - 换人 → `[min_turn_gap_sec, max_turn_gap_sec]`（默认 `[0.25, 1.20]`），留出对话呼吸感。
 - 首句从 `0.0s` 起；末尾留 `tail_pad_sec`（默认 `0.30s`）避免播放器截断尾音。
 - 不读写文件、不调 ffmpeg：S6 与测试共用同一函数。
 - `length_ratio > mastering.length_ratio_warn`（默认 `1.35`）时记 WARN「中文配音比原节目长 N%」；`< 0.5` 时 info 提示「中文信息密度高，正常」。**只观测，不介入**。
 
 **6.2 播客音频导出**
 
-- `separation.enabled == true`：`audio_bg.wav` 以 `mastering.bg_duck_db` 压低后与配音轨回混。
-- `separation.enabled == false`（F11）：**不混背景**（避免把原英文人声混回成品），成品仅含配音轨。
-- 配音轨拼装：按 `AlignmentPlan` 的 `place_start` 把 `work/tts/<turn_id>.wav` 逐句写入 44.1kHz 立体声 FLOAT 缓冲，长度 = `total_duration`。**无 time-stretch 步骤**。
+- 背景混音门控（v0.4.0）：`audio_bg.wav` 存在**且**其 RMS ≥ `mastering.bg_min_rms_db`（默认 -40dB）才以 `bg_duck_db` 压低后回混；否则判定为 Demucs 的串音残影，跳过混音（否则中文下面垫着一层英文人声，听感就是"洋腔重影"）。`separation.mode=off` 或无 `audio_bg.wav` 时同样不混。
+- 配音轨拼装（v0.4.0 播客级工艺），按 `AlignmentPlan` 的 `place_start` 逐句写入 44.1kHz 立体声 FLOAT 缓冲，长度 = `total_duration`。每句依次：
+  1. `trim_edge_silence(audio, sr, trim_silence_db, trim_pad_ms)` 裁掉 TTS 首尾死寂（**先裁后量**：`AlignmentPlan` 用裁剪后的真实时长，否则尾静音会让句间空隙翻倍）；
+  2. `resample_audio(audio, sr, 44100)` 抗混叠上采（线性插值会留阶梯与谐波镜像 = 金属味）；
+  3. 说话人响度均衡：增益 = `speaker_level_target_db - active_rms_db`，夹在 `±speaker_level_max_gain_db`，并按峰值余量 `20·log10(0.99/peak)` 二次限幅（永远不会削波）；
+  4. `apply_fade(audio, 44100, fade_in_ms, fade_out_ms)` 短淡入淡出，消除拼接咔嗒声。
+  **无 time-stretch 步骤**。
 - 两遍 `loudnorm` 保证响度准确：
   1. 测量：`ffmpeg -i mix.wav -af loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json -f null -`，用正则从 stderr 提取 `input_i` / `input_tp` / `input_lra` / `input_thresh` / `target_offset`（ffmpeg 的 JSON 每行带 `[Parsed_loudnorm_0 @ ...]` 前缀，不能直接 `json.loads`）；
   2. 应用：`-af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=<...>:measured_TP=<...>:measured_LRA=<...>:measured_thresh=<...>:offset=<...>:linear=true`。
@@ -977,7 +1113,7 @@ length_ratio   = total_duration / english_span
 | `dub list [--status <s>] [--json]` | 使用 `rich` 表格展示任务的 ID、标题、状态、当前阶段、时长、`has_video`（源是否视频）与 `publish_status`。`--status` 只取 `pending`/`running`/`completed`/`failed` 之一（其他值退出码 `2`）。终端宽度 < 128 列时自动切换为「`episode_id` + 状态/阶段/时长」的紧凑行式视图，保证 `episode_id` 始终完整可复制；`--json` 输出纯 JSON（不经 rich 折行）。 |
 | `dub run [--id <episode_id>] [--until <s1..s7>] [--jobs 1] [--section a-b] [--asr auto\|captions\|whisper] [--no-caffeinate]` | 串行消费指定任务或所有 `pending` 任务；自动跳过已完成阶段；每 `pipeline.heartbeat_sec` 秒写一次 `work/progress.json`。`--jobs` 仅接受 `1`（>1 直接报错退出码 `2`）。`--asr` 单次覆盖 `asr.source`（不落库），非法值退出码 `2`。 |
 | `dub status <episode_id>` | 打印 `work/progress.json` 内容（阶段、进度、ETA）与最近若干条 `stage_runs` 的 `metrics_json` 摘要。 |
-| `dub probe-tts --id <episode_id> [--turns-per-speaker 3]` | 对每位说话人渲染试听样音到 `work/probe/`（见 5.6 节 Stage 5），不写清单、不做质检门禁。 |
+| `dub probe-tts --id <episode_id> [--turns-per-speaker 3] [--modes native,xvector,icl,voxcpm2]` | 对每位说话人渲染试听样音到 `work/probe/`（见 5.6 节 Stage 5），不写清单、不做质检门禁；`--modes` 时按每条路线分别渲染到 `work/probe/<mode>/` 并打印耗时/RTF 对比表。 |
 | `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>] [--asr auto\|captions\|whisper]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。`--asr whisper` + `--from s2` 是字幕不可信时的标准逃生路径（同时清掉 `work/captions_repaired.json`）。 |
 | `dub publish <episode_id>` | 单独重新触发 Stage 7（修改 `shownotes.md` 后重推 RSS）。 |
 | `dub rm <episode_id> [--yes] [--keep-files] [--force]` | 删除任务：先删 `stage_runs` 与 `episodes` 行，再删 workspace 目录并报告释放空间。`status=running` 时默认拒绝（需 `--force`）；`workspace_path` 解析后若越出 `workspace_dir` 一律拒绝（退出码 `2`）；`--keep-files` 只删记录；无 `--yes` 时交互确认。 |
@@ -1076,18 +1212,22 @@ length_ratio   = total_duration / english_span
 5. 所有时间值单位为秒，保留一位小数。
 ```
 
-### 9.2 `prompts/pass2_translate.md`（Stage 4 Pass 2：批翻译与控字数）
+### 9.2 `prompts/pass2_translate.md`（Stage 4 Pass 2：批翻译与口语化）
+
+> **v0.4.0 变更**：字数从「绝对红线」降级为「目标字数参考」。旧提示词要求模型为凑字数把句子砍成电报体，是"抖、像电报"听感的直接来源之一。
 
 ```markdown
-你是一位顶级的中文科技/商业播客配音编剧。你的任务是将英文 1v1 访谈字幕翻译为**适合中文配音朗读、自然中英混读、且严格贴合原说话时长**的中文对谈口语。
+你是一位顶级的中文科技/商业播客配音编剧。你的任务是将英文 1v1 访谈字幕翻译为**适合中文配音朗读、自然中英混读、贴合原说话时长的中文对谈口语**。
 
 ### 核心翻译原则
-1. **自然对谈口语（最高优先级）**：像两位聪明的中文科技从业者在播客里聊天，沉稳、流畅、有呼吸感。严禁播音腔、书面翻译腔和机械直译。
-2. **自然中英夹杂**：严格遵守输入提供的 `glossary` 术语表。高频英文术语（如 LLM、PMF、Agent、Scaling Law、ARR、GPU、OpenAI 等）直接保留英文，不要强行翻成生硬中文；其余内容用自然中文意译。
-3. **硬性字数预算（绝对红线）**：每条输入都有 `max_zh_chars` 字段。你的中文译文有效字数**必须小于等于 `max_zh_chars`**（计算规则：1个汉字=1字，1个英文单词=1.5字，标点不计）。
-   - 为满足字数上限，请果断删掉英文口语废话（如 "you know", "sort of", "I mean", "kind of", "like"），合并重复表达，但**绝不能丢失核心观点与逻辑转折**。
-4. **上下文连贯**：参考 `readonly_context` 保持代词指代、人称与情绪一致，但**只翻译 `turns_to_translate` 中的条目**。
-5. **标点服务于朗读**：适当使用逗号、问号、感叹号表达停顿与语气；不要输出括号注释（如 `(笑)`）、Markdown 符号（`*`、`#`）、换行或引号套引号。
+1. **自然对谈口语（最高优先级）**：像两位聪明的中文科技从业者在播客里聊天，沉稳、流畅、有呼吸感。严禁播音腔、书面翻译腔和机械直译。宁可略微超出字数，也不要写成电报式的短句（例如把一句完整的话压成「人类时代终结。」）。
+2. **自然的对话衔接**：中文播客里会自然出现「所以」「其实」「你看」「我是说」「对吧」这类衔接词和语气词。该用就用，它们让口译听起来像人说话；但不要为了凑字数注水。
+3. **自然中英夹杂**：严格遵守输入提供的 `glossary` 术语表。高频英文术语（如 LLM、PMF、Agent、Scaling Law、ARR、GPU、OpenAI 等）直接保留英文；其余内容用自然中文意译。
+4. **人名与地名**：生僻的英文人名/地名翻成顺口的中文音译，或保留常见科技圈写法。
+5. **字数参考（不是绝对红线）**：每条输入有 `max_zh_chars`（1个汉字=1字，1个英文单词=1.5字，标点不计）。优先保自然口语与信息完整；明显冗长时再删减英文口语废话，合并重复表达，但**绝不能**牺牲核心观点与逻辑转折。
+6. **上下文连贯**：参考 `readonly_context` 保持代词指代、人称与情绪一致，但**只翻译 `turns_to_translate` 中的条目**。
+7. **标点服务于朗读**：适当使用逗号、问号、感叹号。**禁止**输出省略号 `……`、成串破折号 `——`、括号注释（如 `(笑)`）、Markdown 符号、换行或引号套引号。
+8. **数字与符号写成口语**：`2026年`→「二零二六年」，`50%`→「百分之五十」，`$100`→「一百美元」。
 
 ### 输出格式要求
 严格输出一个 JSON 对象，格式如下，不得漏掉、合并或修改任何 `turn_id`：

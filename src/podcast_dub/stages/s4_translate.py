@@ -66,7 +66,12 @@ def merge_segments(segments: list[RawSegment], cfg: Settings) -> list[MergedTurn
 
 
 def max_zh_chars_for(duration: float, cfg: Settings) -> int:
-    return max(4, int(duration * cfg.llm.zh_chars_per_sec))
+    """字数预算（v0.4.0）：`zh_chars_per_sec` 给上限、`min_zh_chars` 保下限。
+
+    v0.3.x 的硬红线 4.4 字/秒 + 下限 4 字会把 1-2s 的短句压成「电报体」
+    （例如 `人类时代终结。`），中文听众听到的就是抖、不自然。
+    """
+    return max(cfg.llm.min_zh_chars, int(duration * cfg.llm.zh_chars_per_sec))
 
 
 def sample_turns(turns: list[MergedTurn], cfg: Settings) -> list[MergedTurn]:
@@ -100,8 +105,20 @@ def translate_turn_with_budget(
     readonly_context: list[str],
     cfg: Settings,
 ) -> tuple[str, list[str]]:
-    """字数额度闭环：直通 -> 带反馈重试 -> 从句裁剪（SPEC Stage 4 4.5）。"""
+    """字数额度闭环（v0.4.0 双模式）。
+
+    - `budget_mode=soft`（默认）：预算只是参考——口语冗余在 `budget_soft_factor`
+      倍以内直接放行，只有超过 `budget_hard_factor` 倍才在重试后裁剪；
+    - `budget_mode=strict`：v0.3.x 的旧行为（超一字就重写，再超就裁到预算）。
+    """
     flags: list[str] = []
+    han, en = cfg.llm.chars_per_zh_han, cfg.llm.chars_per_zh_en_word
+    soft_limit = max_zh_chars * max(1.0, cfg.llm.budget_soft_factor)
+    hard_limit = max_zh_chars * max(1.0, cfg.llm.budget_hard_factor)
+    soft = cfg.llm.budget_mode == "soft"
+    # soft 模式下 soft_limit 就是「放行线」，hard_limit 是「必须裁剪线」
+    pass_limit = soft_limit if soft else max_zh_chars
+
     payload = {
         "glossary": glossary_block,
         "readonly_context": readonly_context,
@@ -120,12 +137,14 @@ def translate_turn_with_budget(
         flags.append("llm_missing")
         return _placeholder(turn.text), flags
 
-    if count_zh_budget(text, cfg.llm.chars_per_zh_han, cfg.llm.chars_per_zh_en_word) <= max_zh_chars:
+    if count_zh_budget(text, han, en) <= pass_limit:
         return text, flags
 
     for _ in range(max(0, cfg.llm.budget_retry)):
-        current = count_zh_budget(text, cfg.llm.chars_per_zh_han, cfg.llm.chars_per_zh_en_word)
-        deficit = int(round(current - max_zh_chars))
+        current = count_zh_budget(text, han, en)
+        # 反馈里的口标仍然是软上限（软模式），不让模型为了凑字数写成电报体
+        target = int(round(pass_limit))
+        deficit = int(round(current - target))
         retry_user = json.dumps(
             {
                 "glossary": glossary_block,
@@ -135,12 +154,12 @@ def translate_turn_with_budget(
                         "turn_id": turn.index,
                         "speaker": turn.speaker,
                         "text_en": turn.text,
-                        "max_zh_chars": max_zh_chars,
+                        "max_zh_chars": target if soft else max_zh_chars,
                     }
                 ],
                 "budget_feedback": (
-                    f"上一版译文 {int(round(current))} 字，超过上限 {max_zh_chars} 字，"
-                    f"请删减约 {max(deficit, 1)} 字后重译。"
+                    f"上一版译文 {int(round(current))} 字，超过参考上限 {target} 字，"
+                    f"请删减约 {max(deficit, 1)} 字后重译（优先删含信息量低的语气词，不要改成电报体）。"
                 ),
             },
             ensure_ascii=False,
@@ -149,10 +168,15 @@ def translate_turn_with_budget(
         if retry is not None:
             text = retry
             flags.append("budget_retried")
-        if count_zh_budget(text, cfg.llm.chars_per_zh_han, cfg.llm.chars_per_zh_en_word) <= max_zh_chars:
+        if count_zh_budget(text, han, en) <= pass_limit:
             return text, flags
 
-    trimmed = trim_to_budget(text, max_zh_chars, cfg.llm.chars_per_zh_han, cfg.llm.chars_per_zh_en_word)
+    if soft and count_zh_budget(text, han, en) <= hard_limit:
+        # 只比软上限略长：宁可自然也不要电报体
+        return text, flags
+
+    limit = hard_limit if soft else max_zh_chars
+    trimmed = trim_to_budget(text, limit, han, en)
     if "budget_retried" not in flags:
         flags.append("budget_retried")
     flags.append("trimmed")
@@ -276,7 +300,7 @@ class TranslateStage(Stage):
                         tts_text=normalize_tts_text(
                             final_text,
                             tuple(ctx.glossary.spell_out_acronyms),
-                            spell_out=False,
+                            spell_out=cfg.tts.spell_out_acronyms,
                         ),
                         qc_flags=final_flags,
                     )
