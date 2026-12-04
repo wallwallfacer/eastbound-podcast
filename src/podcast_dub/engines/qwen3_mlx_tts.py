@@ -2,11 +2,13 @@
 
 v0.4.0 三种工作模式，全部显式传采样参数（不再依赖模型 `generation_config`）：
 
-- `voice_mode=native`（默认）：CustomVoice 模型 + 内置中文音色（`voice` + `instruct`），
+- `voice_mode=clone` + `clone_mode=xvector`（默认，人工盲听 4/4 胜出）：Base 模型，
+  只传 `ref_audio`（不给 `ref_text`），走 x-vector 声纹路径 —— 保留真人原音色但不继承
+  英文韵律，同时避开 ICL 分支强制的 `repetition_penalty >= 1.5`。该模式库内不支持批处理，
+  S5 会自动逐句合成（想提速可调 `tts.parallel_workers`）。
+- `voice_mode=native`：CustomVoice 模型 + 内置中文音色（`voice` + `instruct`），
   走 mlx-audio 的连续批处理。不需要参考音，因此没有跨语种 ICL、
   也不会命中库内 ICL 分支强制的 `repetition_penalty >= 1.5`。
-- `voice_mode=clone` + `clone_mode=xvector`：Base 模型，只传 `ref_audio`（不给 `ref_text`），
-  走 x-vector 声纹路径 —— 保留音色但不继承英文韵律，同时避开 ICL 的 1.5 惩罚。
 - `voice_mode=clone` + `clone_mode=icl`：完整 ICL（`ref_audio` + `ref_text`），
   批处理后检查是否触及 token 上限（库内截断 bug），命中则退回逐句。
 """

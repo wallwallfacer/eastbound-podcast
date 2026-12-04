@@ -122,7 +122,9 @@ tts:
   # 引擎：qwen3_mlx | voxcpm2
   engine: "qwen3_mlx"
   # native：用模型自带中文音色（零参考音，无 ICL 洋腔）；clone：克隆英文原声
-  voice_mode: "native"
+  # 默认 clone + xvector：盲听 A/B 4/4 选中真实声纹克隆（见 SPEC 5.1.0）；
+  # 想用内置中文音色（零参考音）改回 "native"
+  voice_mode: "clone"
   # clone 模式：xvector 只给声纹（避开库内 ICL 的 1.5 惩罚）/ icl 完整 ICL
   clone_mode: "xvector"
   model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
@@ -139,6 +141,8 @@ tts:
   cache_clear_interval: 50
   seed: 42
   # 提速旋钮（v0.3.3）：同一说话人批处理 + 说话人级并行进程
+  # clone+xvector 不支持库内批处理（逐句合成），提速手段是 parallel_workers；
+  # 每个 worker 要独立加载 1.7B 模型，机器内存不足时保持 1
   batch_size: 16
   parallel_workers: 1
   batch_fallback_to_single: true

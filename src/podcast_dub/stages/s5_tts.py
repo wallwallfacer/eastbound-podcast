@@ -98,9 +98,19 @@ def group_by_speaker(turns, refs: dict[str, SpeakerRef]) -> dict[str, list[TurnJ
     """按说话人分组；组内按文本长度升序（长度相近同批减少 padding 浪费）。"""
     groups: dict[str, list[TurnJob]] = {}
     fallback = next(iter(refs.values())).speaker_id if refs else ""
+    orphaned: set[str] = set()
     for turn in turns:
         speaker = turn.speaker if turn.speaker in refs else fallback
+        if speaker != turn.speaker:
+            orphaned.add(turn.speaker)
         groups.setdefault(speaker, []).append(TurnJob.from_turn(turn))
+    if orphaned:
+        # 没有参考音的说话人（S3 丢弃或人数变化）会借用第一个说话人的音色，必须留痕
+        log.warning(
+            "%s 没有参考音（S3 未产出），这些句子会借用 %s 的音色",
+            "、".join(sorted(orphaned)),
+            fallback,
+        )
     for jobs in groups.values():
         jobs.sort(key=lambda j: (len(j.text), j.turn_id))
     return groups
@@ -109,6 +119,13 @@ def group_by_speaker(turns, refs: dict[str, SpeakerRef]) -> dict[str, list[TurnJ
 # --------------------------------------------------------------------------
 # 自动配音决策（v0.4.0）
 # --------------------------------------------------------------------------
+def effective_voice_mode(cfg: Settings, refs: dict[str, SpeakerRef]) -> str:
+    """clone 路线必须有参考音；参考音缺失时退回 native，避免 Base 模型无 ref 空跑。"""
+    if cfg.tts.voice_mode == "clone" and not refs:
+        return "native"
+    return cfg.tts.voice_mode
+
+
 def _voice_pool(cfg: Settings, gender: str) -> list[tuple[str, str]]:
     """返回 [(qwen3 voice, voxcpm2 slot)]；unknown 默认当 male（科技播客以男声居多）。"""
     t = cfg.tts
@@ -390,6 +407,14 @@ class TTSStage(Stage):
         refs = SpeakerRefs.model_validate(
             json.loads((ctx.work / "speaker_refs.json").read_text(encoding="utf-8"))
         ).refs
+        mode = effective_voice_mode(cfg, refs)
+        if mode != cfg.tts.voice_mode:
+            log.warning(
+                "voice_mode=%s 但 speaker_refs.json 没有参考音，本次退回 %s 内置音色",
+                cfg.tts.voice_mode,
+                mode,
+            )
+            cfg.tts.voice_mode = mode
         jsonl = ctx.work / "tts_manifest.jsonl"
         done = read_manifest_jsonl(jsonl)
         progress = ProgressWriter(

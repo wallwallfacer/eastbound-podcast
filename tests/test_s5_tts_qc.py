@@ -115,14 +115,47 @@ def test_qwen3_engine_kwargs_and_wav(cfg, tmp_path):
     kwargs = engine.model.kwargs
     assert kwargs["lang_code"] == "Chinese"
     assert "speed" not in kwargs
-    # v0.4.0 默认 native（CustomVoice）：不传 ref_audio，改用内置中文音色
-    assert kwargs.get("voice")
+    # 默认 clone+xvector：只给声纹，ref_text 必须显式 None（避开 ICL 分支）
+    assert kwargs["ref_audio"].endswith("ref.wav")
+    assert kwargs["ref_text"] is None
+    assert "voice" not in kwargs
     data, sr = sf.read(str(out))
     assert sr == 24000
     assert abs(result.actual_duration - 0.2) < 0.01
     assert result.sample_rate == 24000
     assert result.rtf == 0.5
     assert round(result.peak_memory_mb or 0) == 10
+
+
+def test_group_by_speaker_warns_on_missing_ref(caplog):
+    """有参考音但缺某个说话人时，借用第一个说话人音色并留 warning（不能静默换音色）。"""
+    from podcast_dub.models import TranslatedTurn
+    from podcast_dub.stages.s5_tts import group_by_speaker
+
+    def turn(i, spk):
+        return TranslatedTurn(
+            turn_id=i, speaker=spk, start=float(i), end=float(i) + 1, target_duration=1.0,
+            max_zh_chars=8, text_en="x", text_zh="你好世界", tts_text="你好世界",
+        )
+
+    refs = {"SPEAKER_00": object(), "SPEAKER_01": object()}
+    refs["SPEAKER_00"] = type("R", (), {"speaker_id": "SPEAKER_00"})()
+    refs["SPEAKER_01"] = type("R", (), {"speaker_id": "SPEAKER_01"})()
+    with caplog.at_level("WARNING"):
+        groups = group_by_speaker([turn(0, "SPEAKER_00"), turn(1, "SPEAKER_07")], refs)
+    assert set(groups) == {"SPEAKER_00"}
+    assert len(groups["SPEAKER_00"]) == 2
+    assert any("SPEAKER_07" in r.message for r in caplog.records)
+
+
+def test_effective_voice_mode_falls_back_without_refs(cfg):
+    """clone 但没有任何参考音时退回 native，避免 Base 模型无 ref 空跑。"""
+    from podcast_dub.stages.s5_tts import effective_voice_mode
+
+    cfg.tts.voice_mode = "clone"
+    assert effective_voice_mode(cfg, {}) == "native"
+    cfg.tts.voice_mode = "native"
+    assert effective_voice_mode(cfg, {}) == "native"
 
 
 def test_qwen3_split_guard(cfg, tmp_path):

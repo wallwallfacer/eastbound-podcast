@@ -8,7 +8,7 @@
 
 | 版本 | 日期 | 修订摘要 |
 | :--- | :--- | :--- |
-| 0.4.0 | 2026-12-08 | **全链路中文自然度升级**（洋腔/发抖/金属味/电报体四个听感缺陷的根因修复）：① **S2 智能分离门控** `separation.mode = auto\|always\|off`，底噪 < `clean_floor_db` 的干净棚录播客直接跳过 Demucs（消除声底发虚与英文串音残影），S6 另加 `mastering.bg_min_rms_db` 跳过低能量背景混音；② **S3 参考音清洗**：时长收紧到 6-10s、完整句边界加分/半句截断降权、um/uh/you know 口癖按比例扣分，并估算 `f0_median_hz` + `gender_guess` 供原生音色配对；③ **S4 软字数预算** `budget_mode=soft`（1.35 倍内放行，> 2 倍才裁剪，`min_zh_chars=14` 兜底）彻底消灭「人类时代终结。」式电报体，Prompt 换成口语化要求，`utils/text_norm.py` 新增年份/百分比/货币/小数/范围/中英空格/省略号的朗读正则化，合并窗口放宽到 18s/26s；④ **S5 原生中文优先**：默认 `voice_mode=native` + `Qwen3-TTS-12Hz-1.7B-CustomVoice`（内置中文音色 Uncle_Fu/Dylan/Serena/Vivian + instruct 风格），显式采样参数 `temperature=0.7 / top_k=40 / top_p=0.85 / repetition_penalty=1.05`（旧路径走 ICL 时库内强制 1.5，直接破坏中文声调），新增 `clone+xvector`（只给声纹、避开 ICL 与 1.5）与 `clone+icl`（带截断回退）两档，新增 **VoxCPM2 引擎**（VoiceDesign→6s 中文锚点音克隆锁定，48kHz），新增自动配音决策 `work/voice_cast.json`、`self_sim_mean` 音色漂移门禁与 `probe-tts --modes native,xvector,icl,voxcpm2` A/B 试听；⑤ **S6 播客级母带**：抗混叠重采样（`scipy.signal.resample_poly` 取代 `np.interp`）、首尾静音裁剪、10/15ms 淡入淡出、按说话人活跃语音 RMS 均衡（`-20 dBFS`，带余量防削波）、同人衔接（0.15-0.60s）与换人停顿（0.25-1.20s）区分；⑥ 新增 `scipy` 直接依赖与 `tests/test_media_dsp.py`。**仍然全本地、全开源、零付费 API**。 |
+| 0.4.0 | 2026-12-08 | **全链路中文自然度升级**（洋腔/发抖/金属味/电报体四个听感缺陷的根因修复）：① **S2 智能分离门控** `separation.mode = auto\|always\|off`，底噪 < `clean_floor_db` 的干净棚录播客直接跳过 Demucs（消除声底发虚与英文串音残影），S6 另加 `mastering.bg_min_rms_db` 跳过低能量背景混音；② **S3 参考音清洗**：时长收紧到 6-10s、完整句边界加分/半句截断降权、um/uh/you know 口癖按比例扣分，并估算 `f0_median_hz` + `gender_guess` 供原生音色配对；③ **S4 软字数预算** `budget_mode=soft`（1.35 倍内放行，> 2 倍才裁剪，`min_zh_chars=14` 兜底）彻底消灭「人类时代终结。」式电报体，Prompt 换成口语化要求，`utils/text_norm.py` 新增年份/百分比/货币/小数/范围/中英空格/省略号的朗读正则化，合并窗口放宽到 18s/26s；④ **S5 多路线 TTS**：默认 `voice_mode=clone` + `clone_mode=xvector`（人工盲听 4/4 胜出，真实声纹、只给 ref_audio 不给 ref_text），另备 `voice_mode=native` + `Qwen3-TTS-12Hz-1.7B-CustomVoice`（内置中文音色 Uncle_Fu/Dylan/Serena/Vivian + instruct 风格），显式采样参数 `temperature=0.7 / top_k=40 / top_p=0.85 / repetition_penalty=1.05`（旧路径走 ICL 时库内强制 1.5，直接破坏中文声调），新增 `clone+xvector`（只给声纹、避开 ICL 与 1.5）与 `clone+icl`（带截断回退）两档，新增 **VoxCPM2 引擎**（VoiceDesign→6s 中文锚点音克隆锁定，48kHz），新增自动配音决策 `work/voice_cast.json`、`self_sim_mean` 音色漂移门禁与 `probe-tts --modes native,xvector,icl,voxcpm2` A/B 试听；⑤ **S6 播客级母带**：抗混叠重采样（`scipy.signal.resample_poly` 取代 `np.interp`）、首尾静音裁剪、10/15ms 淡入淡出、按说话人活跃语音 RMS 均衡（`-20 dBFS`，带余量防削波）、同人衔接（0.15-0.60s）与换人停顿（0.25-1.20s）区分；⑥ 新增 `scipy` 直接依赖与 `tests/test_media_dsp.py`。**仍然全本地、全开源、零付费 API**。 |
 | 0.3.3 | 2026-12-04 | **S5 提速与音质门禁**：新增 `synthesize_batch`（同一参考音的多句走 mlx-audio `batch_generate`，一次前向摊薄 1.7B 权重的逐 token 读取）与**说话人级并行 worker 进程**（`multiprocessing` spawn，每进程独占一份模型，产物写 `work/tts_shards/<speaker>.jsonl` 由父进程合并去重）；新增配置 `tts.batch_size` / `parallel_workers` / `batch_fallback_to_single` / `worker_stall_timeout_sec` 与 `tts.quality.*`；批失败退化逐句、worker 崩溃/卡死转串行补跑、QC 失败仅重试该句；新增 `utils/quality.py`（基频中位数/IQR + wespeaker 声纹余弦相似度）与 `work/tts_quality.json`，`TTSChunkResult` 增 `speaker_similarity` / `f0_median`；新增 `scripts/bench_tts_speed.py` 真机基准与**采用规则**（提速 ≥1.67× 且 `sim_mean` 下降 ≤0.03 且 `f0_iqr` ≤1.25× 才采纳批处理）。**不更换模型、不修改采样参数、不缩短参考音**。 |
 | 0.3.2 | 2026-12-04 | **字幕优先通道**：`ingest.fetch_subtitles`（默认 `true`）让 S1 在下载音频时用 `--write-subs --write-auto-subs --sub-langs --sub-format json3/vtt/srt/best` 顺带拉源码字幕，字幕落 `work/captions/`（不经 `--convert-subs`，保住 json3 逐词时间戳）；新增 `asr.source = auto\|captions\|whisper` 与 `utils/captions.py`（逐词时间轴去重 → 段 → 统计/门槛），`auto` 下字幕达标就跳过 Whisper，否则回退；**唯一一次 LLM pass**（`prompts/captions_repair.md`）同时做补标点/改明显误听/轻度润色与语义质检（`quality.ok`，过半批次否决则整集回退 Whisper）；确定性门槛（覆盖率/词密度/拉丁字母比）在 LLM 之前跑，不通过不花 token；`--section` 片段按 section 起点平移字幕时间轴；`EpisodeMeta` 增 `captions_path`/`captions_kind`；`download_meta.json` 增 `captions` 块；`dub run/retry --asr` 单次覆盖；Demucs 与背景混音**不变**。 |
 | 0.3.1 | 2026-12-03 | **下载加固**（汲取 `video-download` skill 实战经验）：`YtdlpSource` 下载改走子进程 `sys.executable -m yt_dlp`（可设 `download_timeout_sec` 真超时、可 kill、可清 `.part`、argv 纯函数可单测）；新增反爬凭证 `cookies_from_browser` / `cookies_file`（**默认全关**，`dub add --cookies-from-browser/--cookies` 落库到新列 `episodes.cookies_mode`，Stage 1 优先读 episode 级）；**停止覆盖 UA**（`user_agent: null`，交给 yt-dlp 按平台选择）；下载后硬校验 `validate_download()`（`duration>0`、必须有音轨、整集体积 ≥ `min_media_bytes`、片段时长覆盖率 ≥ `section_duration_ratio_min`）；新增 `work/download_meta.json` 溯源 sidecar；doctor 的 `yt_dlp` 检查改为真实 `--version`，新增「下载凭证」行；失败信息内联三条可操作提示（cookie / 代理 / 升级 yt-dlp）。 |
@@ -285,7 +285,8 @@ llm:
 
 tts:
   engine: "qwen3_mlx"                # qwen3_mlx | voxcpm2
-  voice_mode: "native"               # native（内置中文音色，零参考音）| clone（克隆英文原声）
+  # 默认 clone + xvector：人工盲听 4/4 选中真实声纹克隆（见 5.1.0a）
+  voice_mode: "clone"                # native（内置中文音色，零参考音）| clone（克隆英文原声）
   clone_mode: "xvector"              # voice_mode=clone 时：xvector（只给声纹）| icl（完整 ICL）
   # 16GB Mac 可改为 "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-bf16"
   model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
@@ -872,12 +873,12 @@ $$\text{max\_zh\_chars} = \max(\text{llm.min\_zh\_chars}, \lfloor (end - start) 
 
 | 路线 | 模型 | 调用要点 | 批处理 |
 | :--- | :--- | :--- | :--- |
-| `voice_mode=native`（默认） | `Qwen3-TTS-*-CustomVoice` | `voice=<内置中文音色>` + `instruct=<播客语气>`，**不传 ref_audio** | 支持（连续批处理） |
-| `voice_mode=clone` + `clone_mode=xvector` | `Qwen3-TTS-*-Base` | 只传 `ref_audio`，**`ref_text=None`**（x-vector 声纹路径） | 不支持（库内批处理要求 ref_audio 与 ref_text 同时存在） |
+| `voice_mode=clone` + `clone_mode=xvector`（**默认**） | `Qwen3-TTS-*-Base` | 只传 `ref_audio`，**`ref_text=None`**（x-vector 声纹路径） | 不支持（库内批处理要求 ref_audio 与 ref_text 同时存在） |
+| `voice_mode=native` | `Qwen3-TTS-*-CustomVoice` | `voice=<内置中文音色>` + `instruct=<播客语气>`，**不传 ref_audio** | 支持（连续批处理） |
 | `voice_mode=clone` + `clone_mode=icl` | `Qwen3-TTS-*-Base` | `ref_audio` + `ref_text`（完整 ICL） | 支持，但命中 token 上限即回退逐句 |
 | `engine=voxcpm2` | `VoxCPM2-8bit`（48kHz） | native：VoiceDesign 造 6s 中文锚点音 → 全集 `ref_audio` 锁定；clone：直接传 S3 参考音 | 不支持 |
 
-**5.1.0 真机实测（v0.4.0，`dub probe-tts --modes`，n=4 句／2 说话人，尚未做人工听感验收）**
+**5.1.0 真机实测 + 人工盲听（v0.4.0，`dub probe-tts --modes`，n=4 句／2 说话人）**
 
 样本：`20261201_fred-new-23-openai-will-depue_286fd7` 的 4 个 turn，同一批文本、同一份 S3 参考音，`speaker_instruct` 已换成"语速自然偏快一点"。
 
@@ -892,9 +893,21 @@ $$\text{max\_zh\_chars} = \max(\text{llm.min\_zh\_chars}, \lfloor (end - start) 
 - 超长**主要不在 native 模式本身**，而在 SPEAKER_01：他的中文译文 318 汉字压在 49s 的原文窗口里（需要 6.5 字/秒才追平）。native 只是把它读成 3.6 字/秒（1.79×），而 voxcpm2 / xvector 是**用 6.0 / 5.9 字/秒的偏快语速去追平**——对纯音频播客来说，这比"稍长一点但从容"更伤听感。
 - SPEAKER_00 在 native 下是 0.99×（4.07 字/秒），说明 native 的语速本身是可用的；f0 也比其他路线更接近真人（女声落回 220Hz 区间）。
 - 风险点（听感验收时重点听）：native 长 turn（>150 汉字）可能拖到 45-48s，自回归漂移与重试成本都会上升；voxcpm2 在快速段落会压到 6.3 字/秒且 f0 IQR 掉到 27Hz（有赶读／漏字嫌疑），个别句活跃 RMS 达 -14dB 需要查削波。
-- 结论：默认仍保持 `native`（地道度 + 批处理速度），换路线是一行配置（`tts.engine` / `tts.voice_mode`），但**出厂前必须做一次人工盲听**。要让 fast speaker 的长度更贴原节目，优先调 S4 的 `budget_soft_factor` / `zh_chars_per_sec`，而不是把 TTS 语速往上推。
+**5.1.0a 人工盲听结果（同集 4 句 × 3 路线 + 4 组母带 A/B，标签逐屏独立置换，全部响度对齐到 -24 dB 活跃 RMS）**
 
-- **为什么默认 native**：`mlx-audio` 在「`ref_audio` + `ref_text` 同时存在」时走 ICL 续写，把英文参考音频的语音节奏直接拼到中文前面（洋腔），并且在 `qwen3_tts.py` 内强制 `repetition_penalty = max(传入值, 1.5)`（官方默认 1.05）——高温+强惩罚会直接破坏中文声调与元音稳定性（发抖、发飘）。native 与 xvector 都不进 ICL 分支。
+> **证据强度：小样本、单听者、单集、短片段（11-42s）**。它足以推翻"native 一定更像真人"的先验，但不足以证明长时段（5-10 分钟连续对话）不疲劳——f0 IQR 偏平（29-44Hz）这类问题只在长时间连续收听里才暴露。结论按"暂定默认"处理，长片段复听后再定稿。
+
+| 对比 | 结果 |
+| :--- | :--- |
+| 母带 v0.3.3 vs v0.4.0（换人衔接 ×3、同人连续 6 句 ×1） | **3 组「听不出差别」，1 组选 v0.4.0**；12-20kHz 能量差 15-35dB 客观存在，但在这个素材上**不构成听感偏好**（无一组偏好旧版） |
+| 路线 native / xvector / voxcpm2（4 句） | **xvector 4/4 全胜**；用户对其中一句的评语是「最快那条虽然最流畅，但没有真人音色」 |
+
+- 结论：**默认改为 `voice_mode=clone` + `clone_mode=xvector`**（音色是真人原声、语速自然贴合原文 0.93×，且不触发 ICL 分支）。想换内置中文音色（零参考音、可批处理加速）一行改回 `tts.voice_mode: "native"`。
+- 由此修正一条此前的判断：**「洋腔」的根因是「跨语种 ICL 续写 + 脏参考音」，不是"用参考音做克隆"这件事本身**。这两项在 v0.4.0 里是同时改的（S3 把参考音从 11-12s 带 um/uh 口癖的片段换成 7-8s 完整句，口癖比 0.02/0.12 → 0.00/0.00；xvector 只给声纹、`ref_text=None` 从而不进 ICL 分支），所以**无法把收益单独归因给任何一项**——能确定的只是：这条组合路线 4/4 被选中，而此前的 `icl` 路线（脏参考音 + 完整 ICL）是被投诉洋腔的那条。同时"原生音色一定更像真人"的先验被推翻：真人的音色就是比合成音色更像真人。
+- 母带侧保留全部改动，但**定位改为"伪影与边界情况防护"，而非"这批素材上可感知的提升"**：这批干净的棚录素材上 0/4 偏好旧版（3 平 1 新），即无感知收益也无损失；抗混叠真正兑现价值的场景是齿音重、女声高音区、以及之后再压 AAC/MP3 时对镜像频率的二次放大，响度均衡与停顿规则则针对说话人电平悬殊、接缝爆音这类边界情况——单集干净素材本来就压不出来。
+
+- **为什么默认 clone+xvector（而不是 icl）**：`mlx-audio` 在「`ref_audio` + `ref_text` 同时存在」时走 ICL 续写，把英文参考音频的语音节奏直接拼到中文前面（洋腔），并且在 `qwen3_tts.py` 内强制 `repetition_penalty = max(传入值, 1.5)`（官方默认 1.05）——高温+强惩罚会直接破坏中文声调与元音稳定性（发抖、发飘）。xvector 只给声纹、`ref_text=None`，完全避开这两个坑；`clone+icl` 仅作对照保留。
+- **参考音缺失兜底**：`voice_mode=clone` 但 `speaker_refs.json` 完全为空时，S5 记 warning 并整体退回 `native`（`effective_voice_mode()`，在引擎加载前改 `cfg.tts.voice_mode`，因此模型选择、`cast_for_engine`、`voice_cast.json` 指纹、质检门禁读到的都是生效模式）。**部分说话人缺参考音**时不退模式，而是由 `group_by_speaker()` 借用第一个说话人的音色，并记 warning 点名缺参考音的说话人（绝不静默换音色）。
 - **显式采样参数**：`temperature=tts.temperature(0.7)`、`top_k=tts.top_k(40)`、`top_p=tts.top_p(0.85)`、`repetition_penalty=tts.repetition_penalty(1.05)`。不传就落到 `_resolve_generation_options` 的默认值（temperature 0.9 / top_k 50），主 talker 与 code_predictor 同时高温。
 - 模型选择自动按模式：`voice_mode=native` → `tts.model_id`，`voice_mode=clone` → `tts.clone_model_id`（CustomVoice 模型没有 ref_audio 克隆路径）。
 - VoxCPM2 锚点音存 `work/speaker_refs/<slot>_anchor_zh.wav`，同一音色只生成一次；`cfg_value=2.0`、`inference_timesteps=10`。

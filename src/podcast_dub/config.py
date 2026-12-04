@@ -177,7 +177,7 @@ class TTSCfg(Strict):
 
     engine: Literal["qwen3_mlx", "voxcpm2"] = "qwen3_mlx"
     # native = 用模型自带中文音色（零参考音、无 ICL 洋腔）；clone = 克隆英文原声
-    voice_mode: Literal["native", "clone"] = "native"
+    voice_mode: Literal["native", "clone"] = "clone"
     # clone 模式下的参考音用法：xvector 只给声纹（无英文韵律、避开库内 1.5 惩罚）/ icl 完整 ICL
     clone_mode: Literal["xvector", "icl"] = "xvector"
     model_id: str = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
