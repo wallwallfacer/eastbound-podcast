@@ -1,4 +1,15 @@
-"""Qwen3-TTS Base + mlx-audio 引擎（SPEC Stage 5 5.1）。"""
+"""Qwen3-TTS + mlx-audio 引擎（SPEC Stage 5 5.1）。
+
+v0.4.0 三种工作模式，全部显式传采样参数（不再依赖模型 `generation_config`）：
+
+- `voice_mode=native`（默认）：CustomVoice 模型 + 内置中文音色（`voice` + `instruct`），
+  走 mlx-audio 的连续批处理。不需要参考音，因此没有跨语种 ICL、
+  也不会命中库内 ICL 分支强制的 `repetition_penalty >= 1.5`。
+- `voice_mode=clone` + `clone_mode=xvector`：Base 模型，只传 `ref_audio`（不给 `ref_text`），
+  走 x-vector 声纹路径 —— 保留音色但不继承英文韵律，同时避开 ICL 的 1.5 惩罚。
+- `voice_mode=clone` + `clone_mode=icl`：完整 ICL（`ref_audio` + `ref_text`），
+  批处理后检查是否触及 token 上限（库内截断 bug），命中则退回逐句。
+"""
 
 from __future__ import annotations
 
@@ -28,21 +39,47 @@ def max_tokens_for(target_duration: float) -> int:
     return int(max(MIN_MAX_TOKENS, target_duration * FRAME_RATE_HZ * TOKEN_BUDGET_FACTOR))
 
 
-class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
-    """跨语种零样本克隆：Base 模型 + ref_audio/ref_text，显式 lang_code，禁用 speed。"""
+def _looks_truncated(token_count: int | None, max_tokens: int) -> bool:
+    """批处理是否被 token 上限截断（库内 ICL 批处理有 len(tokens)*6 的截断 bug）。"""
+    if token_count is None:
+        return False
+    return token_count >= max_tokens - 2
 
-    def __init__(self, cfg: Settings):
+
+class BatchTruncatedError(RuntimeError):
+    """批处理命中 token 上限（疑似截断）：应退回逐句重跑。"""
+
+
+class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
+    """Qwen3-TTS（mlx-audio）引擎：native / xvector / icl 三种路线。"""
+
+    def __init__(
+        self,
+        cfg: Settings,
+        *,
+        voice_mode: str | None = None,
+        clone_mode: str | None = None,
+    ):
         self.cfg = cfg
+        self.voice_mode = voice_mode or cfg.tts.voice_mode
+        self.clone_mode = clone_mode or cfg.tts.clone_mode
+        # CustomVoice 模型没有 ref_audio 克隆路径，clone 模式必须换 Base 模型
+        self.model_id = cfg.tts.model_id if self.voice_mode == "native" else cfg.tts.clone_model_id
         self.sample_rate = cfg.tts.sample_rate
         self.model = None
+
+    @property
+    def supports_batch(self) -> bool:
+        # clone+xvector 在库内不被允许批处理（batch_generate 要求 ref_audio 与 ref_text 同时存在）
+        return self.voice_mode == "native" or self.clone_mode == "icl"
 
     def load(self) -> None:
         if self.model is not None:
             return
         from mlx_audio.tts.utils import load_model
 
-        log.info("加载 TTS 模型 %s ...", self.cfg.tts.model_id)
-        self.model = load_model(self.cfg.tts.model_id)
+        log.info("加载 TTS 模型 %s（voice_mode=%s）...", self.model_id, self.voice_mode)
+        self.model = load_model(self.model_id)
         log.info("TTS 模型加载完成")
 
     def _check_text(self, text: str) -> None:
@@ -51,47 +88,92 @@ class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
         if not text.strip():
             raise ValueError("tts_text 为空")
 
+    def _sampling(self, max_tokens: int) -> dict:
+        t = self.cfg.tts
+        return {
+            "max_tokens": max_tokens,
+            "temperature": t.temperature,
+            "top_k": t.top_k,
+            "top_p": t.top_p,
+            "repetition_penalty": t.repetition_penalty,
+        }
+
+    def _default_voice(self) -> str | None:
+        pool = self.cfg.tts.native_male_voices or self.cfg.tts.native_female_voices
+        return pool[0] if pool else None
+
+    def _single_kwargs(
+        self,
+        text: str,
+        ref_audio_path: Path | None,
+        ref_text: str,
+        target_duration: float,
+        voice: str | None,
+        instruct: str | None,
+    ) -> dict:
+        kwargs: dict = {
+            "text": text,
+            "lang_code": self.cfg.tts.lang_code,
+            "verbose": False,
+            **self._sampling(max_tokens_for(target_duration)),
+        }
+        if self.voice_mode == "native":
+            kwargs["voice"] = voice or self._default_voice()
+            if instruct:
+                kwargs["instruct"] = instruct
+            return kwargs
+        # clone：xvector 只给声纹（显式 ref_text=None），icl 才传参考文本
+        kwargs["ref_audio"] = str(ref_audio_path) if ref_audio_path is not None else None
+        kwargs["ref_text"] = ref_text if self.clone_mode == "icl" else None
+        return kwargs
+
+    @staticmethod
+    def _collect(result) -> tuple[np.ndarray, int, dict]:
+        audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+        meta = {
+            "sample_rate": int(getattr(result, "sample_rate", 0) or 0),
+            "rtf": getattr(result, "real_time_factor", None),
+            "peak": getattr(result, "peak_memory_usage", None),
+            "tokens": getattr(result, "token_count", None),
+        }
+        return audio, meta["sample_rate"], meta
+
     def synthesize(
         self,
         text: str,
-        ref_audio_path: Path,
+        ref_audio_path: Path | None,
         ref_text: str,
         out_wav_path: Path,
         target_duration: float,
         seed: int = 42,
+        voice: str | None = None,
+        instruct: str | None = None,
     ) -> TTSChunkResult:
         import mlx.core as mx
 
         self._check_text(text)
         self.load()
         mx.random.seed(seed)
-        max_tokens = max_tokens_for(target_duration)
 
         parts: list[np.ndarray] = []
         rates: list[int] = []
         rtfs: list[float] = []
         peaks: list[float] = []
         tokens: list[int] = []
-        # 禁止 voice 参数；禁止 speed=（mlx-audio 的 adjust_speed 是重采样，会变调）
         for result in self.model.generate(
-            text=text,
-            ref_audio=str(ref_audio_path),
-            ref_text=ref_text,
-            lang_code=self.cfg.tts.lang_code,
-            max_tokens=max_tokens,
-            verbose=False,
+            **self._single_kwargs(text, ref_audio_path, ref_text, target_duration, voice, instruct)
         ):
-            audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+            audio, rate, meta = self._collect(result)
             if audio.size:
                 parts.append(audio)
-            if getattr(result, "sample_rate", None):
-                rates.append(int(result.sample_rate))
-            if getattr(result, "real_time_factor", None) is not None:
-                rtfs.append(float(result.real_time_factor))
-            if getattr(result, "peak_memory_usage", None) is not None:
-                peaks.append(float(result.peak_memory_usage))
-            if getattr(result, "token_count", None) is not None:
-                tokens.append(int(result.token_count))
+            if rate:
+                rates.append(rate)
+            if meta["rtf"] is not None:
+                rtfs.append(float(meta["rtf"]))
+            if meta["peak"] is not None:
+                peaks.append(float(meta["peak"]))
+            if meta["tokens"] is not None:
+                tokens.append(int(meta["tokens"]))
 
         if not parts:
             raise RuntimeError("TTS 未返回任何音频片段")
@@ -112,71 +194,77 @@ class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
             token_count=sum(tokens) if tokens else None,
         )
 
-    # -- 批量合成（v0.3.3 提速） ---------------------------------------
+    # -- 批量合成（v0.3.3 提速 / v0.4.0 多模式）------------------------
     def synthesize_batch(self, items: Sequence[TTSItem]) -> list[TTSChunkResult]:
-        """同一参考音的多句一次前向（mlx-audio `batch_generate`）。
+        """一次前向合成 N 句。
 
-        质量不变：同一模型、同一 tokenizer、同一采样参数、同一参考音，
-        只是把 N 句的权重读取摊薄到一次前向里。
+        - native：`voices`/`instructs` 逐句传入，命中连续批处理；
+        - clone+icl：共用同一参考音，批处理后校验截断，命中则逐句重跑；
+        - clone+xvector：库内不支持，直接逐句。
         """
         items = list(items)
         if not items:
             return []
-        if len(items) == 1:
-            item = items[0]
-            return [
-                self.synthesize(
-                    text=item.text,
-                    ref_audio_path=item.ref_audio_path,
-                    ref_text=item.ref_text,
-                    out_wav_path=item.out_wav_path,
-                    target_duration=item.target_duration,
-                    seed=item.seed,
-                )
-            ]
+        if len(items) == 1 or not self.supports_batch:
+            return [self._single_item(item) for item in items]
+        try:
+            return self._batch_pass(items)
+        except BatchTruncatedError as exc:
+            log.warning("%s；该批 %d 句退回逐句", str(exc)[:160], len(items))
+            return [self._single_item(item) for item in items]
 
+    def _batch_pass(self, items: list[TTSItem]) -> list[TTSChunkResult]:
         import mlx.core as mx
 
         for item in items:
             self._check_text(item.text)
-        ref_paths = {str(item.ref_audio_path) for item in items}
-        ref_texts = {item.ref_text for item in items}
-        if len(ref_paths) > 1 or len(ref_texts) > 1:
-            raise ValueError("synthesize_batch 要求整批共用同一个参考音/参考文本")
+        if self.clone_mode == "icl":
+            ref_paths = {str(item.ref_audio_path) for item in items}
+            ref_texts = {item.ref_text for item in items}
+            if len(ref_paths) > 1 or len(ref_texts) > 1:
+                raise ValueError("synthesize_batch 要求整批共用同一个参考音/参考文本")
 
         self.load()
-        # 批内采样种子统一取首个（同批共享一个 RNG 流）
         mx.random.seed(items[0].seed)
         max_tokens = max(max_tokens_for(item.target_duration) for item in items)
+
+        kwargs: dict = {
+            "texts": [item.text for item in items],
+            "lang_code": self.cfg.tts.lang_code,
+            "stream": False,
+            "verbose": False,
+            **self._sampling(max_tokens),
+        }
+        if self.voice_mode == "native":
+            kwargs["voices"] = [item.voice or self._default_voice() for item in items]
+            kwargs["instructs"] = [item.instruct for item in items]
+        else:
+            kwargs["ref_audio"] = str(items[0].ref_audio_path)
+            kwargs["ref_text"] = items[0].ref_text
 
         started = time.time()
         audios: dict[int, np.ndarray] = {}
         rates: dict[int, int] = {}
         peaks: list[float] = []
         tokens: dict[int, int] = {}
-        for result in self.model.batch_generate(
-            texts=[item.text for item in items],
-            ref_audio=str(items[0].ref_audio_path),
-            ref_text=items[0].ref_text,
-            lang_code=self.cfg.tts.lang_code,
-            max_tokens=max_tokens,
-            stream=False,
-            verbose=False,
-        ):
+        for result in self.model.batch_generate(**kwargs):
             idx = int(getattr(result, "sequence_idx", 0))
-            audio = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+            audio, rate, meta = self._collect(result)
             if audio.size:
                 audios[idx] = audio
-                rates[idx] = int(getattr(result, "sample_rate", 0) or self.sample_rate)
-            if getattr(result, "token_count", None) is not None:
-                tokens[idx] = int(result.token_count)
-            if getattr(result, "peak_memory_usage", None) is not None:
-                peaks.append(float(result.peak_memory_usage))
+                rates[idx] = int(rate or self.sample_rate)
+            if meta["tokens"] is not None:
+                tokens[idx] = int(meta["tokens"])
+            if meta["peak"] is not None:
+                peaks.append(float(meta["peak"]))
         elapsed = time.time() - started
 
         missing = [i for i in range(len(items)) if i not in audios]
         if missing:
             raise RuntimeError(f"批处理缺少 {len(missing)} 句的音频（idx={missing}）")
+        truncated = [i for i, count in tokens.items() if _looks_truncated(count, max_tokens)]
+        if truncated:
+            raise BatchTruncatedError(f"批处理疑似被 token 上限截断（idx={truncated}）")
 
         total_audio = sum(len(a) / rates[i] for i, a in audios.items())
         batch_rtf = (elapsed / total_audio) if total_audio > 0 else None
@@ -206,6 +294,18 @@ class Qwen3MlxTTSEngine(TTSEngine):  # type: ignore[misc]
                 )
             )
         return out
+
+    def _single_item(self, item: TTSItem) -> TTSChunkResult:
+        return self.synthesize(
+            text=item.text,
+            ref_audio_path=item.ref_audio_path,
+            ref_text=item.ref_text,
+            out_wav_path=item.out_wav_path,
+            target_duration=item.target_duration,
+            seed=item.seed,
+            voice=item.voice,
+            instruct=item.instruct,
+        )
 
     def unload(self) -> None:
         if self.model is not None:

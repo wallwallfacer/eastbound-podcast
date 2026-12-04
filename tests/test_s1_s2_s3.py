@@ -268,3 +268,219 @@ def test_ref_mining_stage_writes_refs(make_ctx, tone_wav):
         assert ref.ref_segment_ids
         assert (ctx.work / "speaker_refs" / f"{speaker}.wav").exists()
         assert ref.duration_sec > 1.0
+
+
+# --------------------------- v0.4.0：S2 分离门控 ---------------------------
+def _clean_podcast_wav(path, sr=16000, seconds=12.0, noise_amp=0.0):
+    """纯人声：一段正弦 + 首尾静音（底噪极低）；noise_amp > 0 时加持续背景噪声。"""
+    from podcast_dub.utils.media import write_wav
+
+    audio = np.zeros(int(seconds * sr), dtype=np.float32)
+    tone = 0.3 * np.sin(2 * np.pi * 180 * np.arange(int((seconds - 2) * sr)) / sr)
+    audio[int(1 * sr) : int(1 * sr) + len(tone)] = tone
+    if noise_amp:
+        audio += (noise_amp * np.random.RandomState(0).randn(len(audio))).astype(np.float32)
+    write_wav(path, audio, sr)
+    return path
+
+
+def test_separation_gate_skips_demucs_on_clean_podcast(make_ctx, monkeypatch):
+    import podcast_dub.stages.s2_asr_diarize as s2
+    from podcast_dub.utils.media import write_wav
+
+    ctx = make_ctx()
+    _clean_podcast_wav(ctx.work / "audio_16k_mono.wav")
+    src = np.zeros((16000 * 3, 2), dtype=np.float32) + 0.05
+    write_wav(ctx.work / "audio_44k_stereo.wav", src.mean(axis=1), 44100)
+
+    def boom(*args, **kwargs):  # pragma: no cover - 不该被调用
+        raise AssertionError("干净人声不应该跑 Demucs")
+
+    monkeypatch.setattr(s2, "run_demucs", boom)
+    metrics = s2.prepare_vocals(ctx.cfg, ctx.work)
+
+    assert metrics["separation_skipped"] is True
+    assert metrics["separation_mode"] == "auto"
+    assert metrics["noise_floor_db"] < ctx.cfg.separation.clean_floor_db
+    assert (ctx.work / "audio_vocals.wav").exists()  # 无损下混原件，供 S3 挖参考音
+    assert not (ctx.work / "audio_bg.wav").exists()
+
+
+def test_separation_gate_runs_demucs_on_noisy_audio(make_ctx, monkeypatch):
+    import podcast_dub.stages.s2_asr_diarize as s2
+    from podcast_dub.utils.media import write_wav
+
+    ctx = make_ctx()
+    _clean_podcast_wav(ctx.work / "audio_16k_mono.wav", noise_amp=0.03)
+    write_wav(ctx.work / "audio_44k_stereo.wav", np.zeros(44100 * 3, dtype=np.float32) + 0.05, 44100)
+
+    def fake_demucs(cfg, src_wav, out_dir, progress=None):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vocals = out_dir / "vocals.wav"
+        bg = out_dir / "no_vocals.wav"
+        write_wav(vocals, np.zeros(44100 * 2, dtype=np.float32) + 0.1, 44100)
+        write_wav(bg, np.zeros(44100 * 2, dtype=np.float32) + 0.02, 44100)
+        return vocals, bg
+
+    monkeypatch.setattr(s2, "run_demucs", fake_demucs)
+    metrics = s2.prepare_vocals(ctx.cfg, ctx.work)
+
+    assert metrics["separation_skipped"] is False
+    assert metrics["noise_floor_db"] >= ctx.cfg.separation.clean_floor_db
+    assert (ctx.work / "audio_vocals.wav").exists()
+    assert (ctx.work / "audio_bg.wav").exists()
+
+
+def test_separation_mode_off_and_always(make_ctx, monkeypatch):
+    import podcast_dub.stages.s2_asr_diarize as s2
+    from podcast_dub.utils.media import write_wav
+
+    ctx = make_ctx()
+    _clean_podcast_wav(ctx.work / "audio_16k_mono.wav")
+    write_wav(ctx.work / "audio_44k_stereo.wav", np.zeros(44100, dtype=np.float32), 44100)
+
+    # 旧配置兼容：enabled=false 等价 mode=off
+    ctx.cfg.separation.enabled = False
+    assert ctx.cfg.separation.effective_mode == "off"
+    monkeypatch.setattr(s2, "run_demucs", lambda *a, **k: (_ for _ in ()).throw(AssertionError("off 不该跑")))
+    metrics = s2.prepare_vocals(ctx.cfg, ctx.work)
+    assert metrics["separation_mode"] == "off"
+    assert metrics["separation_skipped"] is True
+    assert not (ctx.work / "audio_vocals.wav").exists()
+
+    # mode=always 即使底噪很低也必须分离
+    ctx.cfg.separation.enabled = True
+    ctx.cfg.separation.mode = "always"
+    calls: list[int] = []
+
+    def fake_demucs(cfg, src_wav, out_dir, progress=None):
+        calls.append(1)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vocals = out_dir / "vocals.wav"
+        write_wav(vocals, np.zeros(44100, dtype=np.float32) + 0.1, 44100)
+        return vocals, None
+
+    monkeypatch.setattr(s2, "run_demucs", fake_demucs)
+    metrics = s2.prepare_vocals(ctx.cfg, ctx.work)
+    assert calls and metrics["separation_skipped"] is False
+
+
+def test_asr_input_prefers_vocals_when_present(make_ctx):
+    from podcast_dub.stages.s2_asr_diarize import AsrDiarizeStage
+
+    ctx = make_ctx()
+    (ctx.work / "audio_16k_mono.wav").write_bytes(b"RIFF")
+    stage = AsrDiarizeStage()
+    assert stage._asr_input(ctx).name == "audio_16k_mono.wav"
+    (ctx.work / "audio_vocals_16k.wav").write_bytes(b"RIFF")
+    assert stage._asr_input(ctx).name == "audio_vocals_16k.wav"
+
+
+# --------------------------- v0.4.0：S3 参考音清洗与声学画像 ---------------------------
+def _ref_audio(sr=16000, seconds=40.0, freq=200.0, silent_until=0.0):
+    audio = np.zeros(int(seconds * sr), dtype=np.float32)
+    start = int(silent_until * sr)
+    tone = 0.3 * np.sin(2 * np.pi * freq * np.arange(len(audio) - start) / sr)
+    audio[start:] = tone
+    return audio
+
+
+def test_select_reference_prefers_complete_sentence_and_penalizes_disfluency(cfg):
+    from podcast_dub.stages.s3_ref_mining import disfluency_ratio, select_reference
+
+    sr = 16000
+    audio = _ref_audio(sr=sr, seconds=40.0)
+    messy = "um so like this is um you know kind of the thing we talk about here today"
+    clean = "This is a complete sentence about scaling laws. And here is another clean one."
+    segments = [
+        RawSegment(id=0, start=0.0, end=8.0, speaker="S", text=messy),
+        RawSegment(id=1, start=10.0, end=18.0, speaker="S", text=clean),
+    ]
+    assert disfluency_ratio(messy) > 0.2
+    assert disfluency_ratio(clean) < 0.05
+
+    picked = select_reference(segments, audio, sr, cfg)
+    assert picked is not None
+    group, score, flag = picked
+    assert flag == ""
+    assert group[0].id == 1  # 完整句 + 无口癖的候选胜出
+    assert score > 0.0
+
+    # 半句截断 + 高口癖：惩罚后分数明显低于同长度的干净候选
+    from podcast_dub.stages.s3_ref_mining import score_group
+
+    clean_score = score_group(8.0, 20, -12.0, -2.0, cfg, disfluency=0.0, starts_clean=True, ends_clean=True)
+    messy_score = score_group(8.0, 20, -12.0, -2.0, cfg, disfluency=0.45, starts_clean=False, ends_clean=False)
+    assert clean_score is not None and messy_score is not None
+    assert messy_score < clean_score - 0.5
+
+
+def test_ref_mining_gender_and_f0(make_ctx):
+    from podcast_dub.models import DiarizedTranscript
+    from podcast_dub.utils.media import write_wav
+
+    ctx = make_ctx(duration=40.0)
+    sr = 16000
+    t = np.arange(int(40 * sr)) / sr
+    male = 0.3 * np.sin(2 * np.pi * 120 * t)
+    female = 0.3 * np.sin(2 * np.pi * 210 * t)
+    audio = np.where((np.arange(len(t)) // int(4.5 * sr)) % 2 == 0, male, female).astype(np.float32)
+    write_wav((ctx.work / "audio_16k_mono.wav"), audio, sr)
+
+    segments = [
+        RawSegment(
+            id=i,
+            start=float(i * 5),
+            end=float(i * 5 + 4.5),
+            speaker="SPEAKER_00" if i % 2 == 0 else "SPEAKER_01",
+            text=" ".join(["word"] * 14),
+        )
+        for i in range(8)
+    ]
+    transcript = DiarizedTranscript(speakers=["SPEAKER_00", "SPEAKER_01"], segments=segments)
+    (ctx.work / "diarized_en.json").write_text(transcript.model_dump_json(), encoding="utf-8")
+
+    RefMiningStage().run(ctx)
+    refs = SpeakerRefs.model_validate(json.loads((ctx.work / "speaker_refs.json").read_text())).refs
+    assert refs["SPEAKER_00"].gender_guess == "male"
+    assert refs["SPEAKER_01"].gender_guess == "female"
+    assert refs["SPEAKER_00"].f0_median_hz == pytest.approx(120.0, abs=10.0)
+    assert refs["SPEAKER_01"].f0_median_hz == pytest.approx(210.0, abs=10.0)
+
+
+def test_ref_mining_resamples_with_antialiasing(make_ctx):
+    """参考音必须走 resample_audio（44.1k 源），不再线性插值下采样。"""
+    import podcast_dub.stages.s3_ref_mining as s3
+    from podcast_dub.models import DiarizedTranscript
+    from podcast_dub.utils.media import write_wav
+
+    ctx = make_ctx(duration=20.0)
+    sr = 44100
+    caller = {}
+    real = s3.resample_audio
+
+    def spy(x, sr_in, sr_out):
+        caller["args"] = (sr_in, sr_out)
+        return real(x, sr_in, sr_out)
+
+    s3.resample_audio = spy
+    try:
+        t = np.arange(int(20 * sr)) / sr
+        write_wav(ctx.work / "audio_16k_mono.wav", 0.3 * np.sin(2 * np.pi * 150 * t), sr)
+        segments = [
+            RawSegment(
+                id=i,
+                start=float(i * 5),
+                end=float(i * 5 + 4.5),
+                speaker="SPEAKER_00",
+                text=" ".join(["word"] * 14),
+            )
+            for i in range(4)
+        ]
+        transcript = DiarizedTranscript(speakers=["SPEAKER_00"], segments=segments)
+        (ctx.work / "diarized_en.json").write_text(transcript.model_dump_json(), encoding="utf-8")
+        RefMiningStage().run(ctx)
+    finally:
+        s3.resample_audio = real
+
+    assert caller["args"] == (44100, 24000)

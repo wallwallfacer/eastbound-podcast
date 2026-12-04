@@ -60,10 +60,36 @@ class SpeakerRef(BaseModel):
     quality_score: float = 0.0
     ref_segment_ids: list[int] = Field(default_factory=list)
     qc_flags: list[str] = Field(default_factory=list)
+    # v0.4.0 声学画像（旧 speaker_refs.json 缺失时为 None/unknown，不影响解析）
+    f0_median_hz: float | None = None
+    gender_guess: Literal["male", "female", "unknown"] = "unknown"
 
 
 class SpeakerRefs(BaseModel):
     refs: dict[str, SpeakerRef] = Field(default_factory=dict)
+
+
+class VoiceCasting(BaseModel):
+    """一个说话人分到的「配音演员」（v0.4.0 自动配音决策的产物）。
+
+    同时记录两套引擎所需信息，`work/voice_cast.json` 可反复审阅与续跑复用：
+    Qwen3 CustomVoice 用 `voice` + `instruct`；VoxCPM2 VoiceDesign 用
+    `voxcpm2_slot` + `voxcpm2_description`（槽位名同时充当锚点音文件名）。
+    """
+
+    speaker_id: str
+    gender: Literal["male", "female", "unknown"] = "unknown"
+    voice: str | None = None
+    instruct: str | None = None
+    voxcpm2_slot: str | None = None
+    voxcpm2_description: str | None = None
+    source: Literal["manual", "auto"] = "auto"
+
+
+class VoiceCast(BaseModel):
+    engine: str = ""
+    voice_mode: str = ""
+    cast: dict[str, VoiceCasting] = Field(default_factory=dict)
 
 
 class TranslatedTurn(BaseModel):

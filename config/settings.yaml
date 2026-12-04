@@ -63,27 +63,40 @@ diarization:
 
 separation:
   enabled: true
+  # auto：干净棚录纯人声（底噪 < clean_floor_db）直接跳过 Demucs；
+  # always：无条件分离；off：完全不分离（旧配置 enabled=false 等价于 off）
+  mode: "auto"
   demucs_model: "htdemucs"
   device: "mps"
+  clean_floor_db: -42.0
 
 segmenting:
   split_gap_sec: 0.8
-  max_turn_sec: 14.0
-  hard_max_turn_sec: 20.0
+  # v0.4.0 放宽窗口：减少同一说话人长段落被反复切碎导致的语调重置
+  max_turn_sec: 18.0
+  hard_max_turn_sec: 26.0
 
 ref_mining:
-  min_duration_sec: 10.0
-  max_duration_sec: 15.0
+  # 参考音收紧到 6-10s（目标 8s）：Qwen3-TTS / VoxCPM2 的最佳参考窗口
+  min_duration_sec: 6.0
+  max_duration_sec: 10.0
   fallback_min_duration_sec: 5.0
   fallback_max_duration_sec: 18.0
-  target_duration_sec: 12.0
+  target_duration_sec: 8.0
   duration_tolerance_sec: 5.0
-  min_words: 18
-  max_words: 45
+  min_words: 12
+  max_words: 35
   max_internal_gap_sec: 0.8
   min_rms_db: -35.0
   hard_min_rms_db: -48.0
   max_peak_db: -1.0
+  # 完整句边界加分 / 半句截断降权
+  sentence_bonus: 0.25
+  clean_start_bonus: 0.15
+  broken_boundary_penalty: 0.4
+  # um/uh/you know 等口癖的扣分上限
+  disfluency_penalty_max: 0.6
+  gender_male_max_hz: 165.0
 
 llm:
   base_url: "https://grabgpt-gateway-meks.itl.mngd.int.engtools.net/unified/v1"
@@ -91,18 +104,29 @@ llm:
   temperature: 0.2
   max_retries: 3
   timeout_sec: 180
-  zh_chars_per_sec: 4.4
+  zh_chars_per_sec: 5.5
   chars_per_zh_han: 1.0
   chars_per_zh_en_word: 1.5
   budget_retry: 1
+  # soft：字数只是参考（1.35 倍内直接放行，> 2 倍才裁剪）；strict：v0.3.x 硬压榨
+  budget_mode: "soft"
+  min_zh_chars: 14
+  budget_soft_factor: 1.35
+  budget_hard_factor: 2.0
   pass1_sample_max_turns: 60
   pass1_sample_max_chars: 12000
   batch_turns: 15
   context_turns: 3
 
 tts:
+  # 引擎：qwen3_mlx | voxcpm2
   engine: "qwen3_mlx"
-  model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+  # native：用模型自带中文音色（零参考音，无 ICL 洋腔）；clone：克隆英文原声
+  voice_mode: "native"
+  # clone 模式：xvector 只给声纹（避开库内 ICL 的 1.5 惩罚）/ icl 完整 ICL
+  clone_mode: "xvector"
+  model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+  clone_model_id: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
   sample_rate: 24000
   lang_code: "Chinese"
   split_guard: true
@@ -119,18 +143,61 @@ tts:
   parallel_workers: 1
   batch_fallback_to_single: true
   worker_stall_timeout_sec: 600
+  # 显式采样参数（不依赖模型 generation_config 的 0.9/50 高温默认）
+  temperature: 0.7
+  top_k: 40
+  top_p: 0.85
+  repetition_penalty: 1.05
+  # 原生中文音色池（CustomVoice：Vivian / Serena / Uncle_Fu / Dylan / Eric）
+  native_male_voices: ["Uncle_Fu", "Dylan", "Eric"]
+  native_female_voices: ["Serena", "Vivian"]
+  # 手动覆盖：{"SPEAKER_00": "Vivian"}
+  speaker_voices: {}
+  # 实测（同一集）：这句比「语速适中」快约 20%（3.2 -> 3.9 字/秒），CustomVoice 默认朗读偏慢
+  speaker_instruct: "像播客里随口聊天那样说，语速自然偏快一点，不要播音腔"
+  speaker_instruct_overrides: {}
+  # 可选：用自带中文参考音覆盖 S3 挖出的英文原声（仅 clone 模式有意义）
+  # speaker_ref_overrides: {"SPEAKER_00": {"path": "/abs/ref.wav", "text": "参考文本"}}
+  speaker_ref_overrides: {}
+  # 缩写逐字母朗读（如 LLM -> L L M）
+  spell_out_acronyms: false
+  # VoxCPM2（VoiceDesign -> 锚点音克隆锁定）
+  voxcpm2_model_id: "mlx-community/VoxCPM2-8bit"
+  voxcpm2_cfg_value: 2.0
+  voxcpm2_timesteps: 10
+  voxcpm2_anchor_text: "大家好，欢迎收听今天的节目，我们聊一聊人工智能领域最近发生的变化。"
+  voxcpm2_voice_descriptions:
+    male_1: "一位四十岁左右的中文男性播客主持人，声音沉稳、低沉、语速适中，发音清晰标准"
+    male_2: "一位三十岁左右的中文男性科技嘉宾，声音清亮自然、有活力，标准普通话"
+    female_1: "一位三十岁左右的中文女性播客主持人，声音温和亲切、明亮清晰，标准普通话"
+    female_2: "一位三十五岁左右的中文女性科技从业者，声音干净利落、沉稳专业，标准普通话"
   quality:
     enabled: true
     sample_turns: 40
     similarity_warn: 0.45
     f0_iqr_warn_hz: 30.0
+    self_similarity_warn: 0.65
 
 mastering:
-  min_turn_gap_sec: 0.20
-  max_turn_gap_sec: 1.50
+  # 同一说话人连续分块（句内接续，停顿更短）
+  same_speaker_min_gap_sec: 0.15
+  same_speaker_max_gap_sec: 0.60
+  # 换人停顿（对话呼吸感）
+  min_turn_gap_sec: 0.25
+  max_turn_gap_sec: 1.20
   tail_pad_sec: 0.30
   length_ratio_warn: 1.35
+  # 拼接工艺：裁掉 TTS 首尾死寂 + 短淡入淡出，消除咔嗒声
+  fade_in_ms: 10.0
+  fade_out_ms: 15.0
+  trim_silence_db: -45.0
+  trim_pad_ms: 30.0
+  # 说话人响度均衡（活跃语音 RMS 对齐到目标）
+  speaker_level_target_db: -20.0
+  speaker_level_max_gain_db: 12.0
   bg_duck_db: -20.0
+  # audio_bg.wav 能量低于该值（多为英文串音残影）时不混入
+  bg_min_rms_db: -40.0
   target_lufs: -16.0
   true_peak_db: -1.5
   loudness_range: 11.0

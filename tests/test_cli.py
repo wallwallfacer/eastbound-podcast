@@ -291,3 +291,62 @@ def test_clean_work_rejects_non_completed(cli_settings):
     _seed(cli_settings, eid, status="running")
     out = RUNNER.invoke(app, ["clean-work", eid], **WIDE)
     assert out.exit_code == 2
+
+
+# --- dub probe-tts --modes ------------------------------------------------
+def _write_meta(raw: dict, episode_id: str) -> Path:
+    """probe-tts 需要 meta.json（load_meta）。"""
+    import json
+
+    from podcast_dub.models import EpisodeMeta
+
+    ws = Path(raw["workspace_dir"]) / episode_id
+    meta = EpisodeMeta(
+        episode_id=episode_id,
+        source_uri=f"https://example.com/{episode_id}",
+        source_type="local",
+        title_en=episode_id,
+        duration_sec=10.0,
+    )
+    (ws / "meta.json").write_text(json.dumps(meta.model_dump(mode="json")), encoding="utf-8")
+    return ws
+
+
+def test_probe_tts_modes_passes_modes_through(cli_settings, monkeypatch):
+    import podcast_dub.stages.s5_tts as s5
+
+    _seed(cli_settings, "20260101_probe_aaaaaa", status="completed")
+    _write_meta(cli_settings, "20260101_probe_aaaaaa")
+    captured: dict = {}
+
+    class FakeRun:
+        def __init__(self, mode, files):
+            self.mode = mode
+            self.files = files
+            self.elapsed_sec = 1.5
+            self.load_sec = 0.5
+            self.audio_sec = 2.0
+            self.rtf_avg = 0.75
+
+    def fake_probe_modes(ctx, modes, turns_per_speaker=3):
+        captured["modes"] = list(modes)
+        captured["turns"] = turns_per_speaker
+        return [FakeRun(m, []) for m in modes]
+
+    monkeypatch.setattr(s5, "probe_tts_modes", fake_probe_modes)
+    out = RUNNER.invoke(
+        app,
+        ["probe-tts", "--id", "20260101_probe_aaaaaa", "--modes", "native,voxcpm2", "--turns-per-speaker", "2"],
+        **WIDE,
+    )
+    assert out.exit_code == 0, out.output
+    assert captured == {"modes": ["native", "voxcpm2"], "turns": 2}
+    assert "native" in out.output and "voxcpm2" in out.output
+
+
+def test_probe_tts_rejects_unknown_mode(cli_settings):
+    _seed(cli_settings, "20260101_probe_bbbbbb", status="completed")
+    _write_meta(cli_settings, "20260101_probe_bbbbbb")
+    out = RUNNER.invoke(app, ["probe-tts", "--id", "20260101_probe_bbbbbb", "--modes", "bogus"], **WIDE)
+    assert out.exit_code == 2
+    assert "bogus" in out.output
