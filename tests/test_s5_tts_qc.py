@@ -108,6 +108,7 @@ def test_qwen3_engine_kwargs_and_wav(cfg, tmp_path):
             self.kwargs = kwargs
             yield FakeResult()
 
+    cfg.tts.voice_mode = "clone"  # 本用例验证 xvector 分支，不依赖配置默认值
     engine = Qwen3MlxTTSEngine(cfg)
     engine.model = FakeModel()
     out = tmp_path / "a.wav"
@@ -115,7 +116,7 @@ def test_qwen3_engine_kwargs_and_wav(cfg, tmp_path):
     kwargs = engine.model.kwargs
     assert kwargs["lang_code"] == "Chinese"
     assert "speed" not in kwargs
-    # 默认 clone+xvector：只给声纹，ref_text 必须显式 None（避开 ICL 分支）
+    # clone+xvector：只给声纹，ref_text 必须显式 None（避开 ICL 分支）
     assert kwargs["ref_audio"].endswith("ref.wav")
     assert kwargs["ref_text"] is None
     assert "voice" not in kwargs
