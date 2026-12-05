@@ -1145,7 +1145,13 @@ length_ratio   = total_duration / english_span
 | `dub retry <episode_id> [--from <s1..s7>] [--until <s1..s7>] [--asr auto\|captions\|whisper]` | **同时清理**该阶段及之后的所有产物文件（`stages/base.py::clean_from`），再重新执行；`--until` 可只跑到指定阶段。`--asr whisper` + `--from s2` 是字幕不可信时的标准逃生路径（同时清掉 `work/captions_repaired.json`）。 |
 | `dub publish <episode_id>` | 单独重新触发 Stage 7（修改 `shownotes.md` 后重推 RSS）。 |
 | `dub rm <episode_id> [--yes] [--keep-files] [--force]` | 删除任务：先删 `stage_runs` 与 `episodes` 行，再删 workspace 目录并报告释放空间。`status=running` 时默认拒绝（需 `--force`）；`workspace_path` 解析后若越出 `workspace_dir` 一律拒绝（退出码 `2`）；`--keep-files` 只删记录；无 `--yes` 时交互确认。 |
-| `dub clean-work <episode_id>` | 安全清理 `work/` 下的大体积中间 WAV（仅允许对 `completed` 任务执行；保留 `meta.json`、`tts_manifest.jsonl`、`progress.json`）。 |
+| `dub clean-work <episode_id>` | 安全清理 `work/` 下的大体积中间 WAV（仅允许对 `completed` 任务执行；保留 `meta.json`、`tts_manifest.jsonl`、`progress.json`）。**注意它会连 `work/tts/` 逐句音频一起删**，之后想只重跑 S6 就必须先重跑 S5；若想保留"改母带 3 分钟出片"的能力，就手工只删 `demucs/`、`voice_track.wav`、`mix.wav`、`audio_*` 这些真正的中间件（本集实测 5.6 GB → 412 MB，`work/tts/` 与全部 json 保留）。 |
+
+**7.x 运维注意（v0.4.0 实测踩到）**
+
+- **`PODCAST_DUB_SETTINGS` 指向副本时，副本目录必须自带 `config/` 与 `prompts/`**：`glossary_path` / `prompts_dir` 是相对 settings 文件解析的，缺了会在建 context 阶段就 `FileNotFoundError`，且**一步流水线都没跑就退出**（看起来像"跑完了但没产物"）。做 A/B 副本时用 `cp -R config prompts <副本>/`。
+- **`retry --from sN` 会删掉 sN 及之后的全部产物**（含 `dist/`）。做"同一集多方案对比"时，先把要保留的成品拷到 `work/ab_*/` 之类**不在 `STAGE_ARTIFACTS` 清单里的目录**，否则会被连带删除。
+- 参考音与 `work/tts/` 是重跑成本最高的两项（S3 ≈ 1-2 分钟、S5 ≈ 35-70 分钟），清理时优先保它们。
 
 ---
 
